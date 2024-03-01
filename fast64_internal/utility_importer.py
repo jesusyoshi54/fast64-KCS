@@ -35,7 +35,6 @@ class Parser:
 
 # basic methods and utility to parse scripts or data streams of bytecode
 class DataParser:
-
     # parsing flow status codes
     continue_parse = 1
     break_parse = 2
@@ -52,7 +51,7 @@ class DataParser:
     def parse_stream_from_start(self, dat_stream: Sequence[Any], entry_id: Any, *args, **kwargs):
         self.reset_parser(entry_id)
         self.parse_stream(dat_stream, entry_id, *args, **kwargs)
-        
+
     def parse_stream(self, dat_stream: Sequence[Any], entry_id: Any, *args, **kwargs):
         parser = self.parsed_streams.get(entry_id)
         if not parser:

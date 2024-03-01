@@ -17,6 +17,7 @@ from ..utility import PluginError, parentObject
 #    IO Operators
 # ------------------------------------------------------------------------
 
+
 # import a collision file / level block file
 class KCS_Import_Col(Operator):
     bl_label = "Import Col Data"
@@ -81,16 +82,14 @@ class KCS_Import_Anims(Operator):
         scene = context.scene.KCS_scene
         bank_id = scene.import_bank_id.bank_id()
         base_path = Path(scene.decomp_path) / "assets"
-        geo_file = base_path /  "geo" / (f"bank_{bank_id[0]}") / (f"{bank_id[1]}")
+        geo_file = base_path / "geo" / (f"bank_{bank_id[0]}") / (f"{bank_id[1]}")
         if scene.file_format == "binary":
             name = geo_file / "geo.bin"
             if not name.exists():
                 name = geo_file / "block.bin"
             if not name.exists():
                 raise PluginError(f"Could not find file {name}, geo Bank/ID does not exist")
-            import_geo_bin_anims(
-                name, context, base_path, "{}-{}".format(*bank_id)
-            )
+            import_geo_bin_anims(name, context, base_path, "{}-{}".format(*bank_id))
         else:
             raise PluginError("C importing is not supported yet")
         return {"FINISHED"}
@@ -258,6 +257,7 @@ class KCS_Export_Col(Operator):
 # these operators are added to panels to make things easier for the users
 # their purpose is to aid in level creation
 
+
 # adds a level empty with the hierarchy setup needed to have one basic node
 class KCS_Add_Level(Operator):
     bl_label = "Add Level Empty"
@@ -330,8 +330,8 @@ class KCS_Animate_Nodes(Operator):
                         context.scene.frame_end = max_frame
                     set_camera_pathing(camera, child, frame_start=frame_start, resolve_time=resolve_time)
         # set rendering properties to fit kirby
-        context.scene.render.engine = "BLENDER_EEVEE" # speed
-        context.scene.eevee.taa_render_samples = 16 # speed
+        context.scene.render.engine = "BLENDER_EEVEE"  # speed
+        context.scene.eevee.taa_render_samples = 16  # speed
         context.scene.view_settings.view_transform = "Standard"
         context.scene.sequencer_colorspace_settings.name = "sRGB"
         context.scene.view_settings.exposure = 0
@@ -342,7 +342,9 @@ class KCS_Animate_Nodes(Operator):
         context.scene.render.fps = 30
         context.scene.render.film_transparent = True
         context.scene.render.image_settings.file_format = "FFMPEG"
-        bpy.ops.script.python_file_run(filepath="C:\\Program Files\\Blender Foundation\\Blender 3.2\\3.2\\scripts\\presets\\ffmpeg\\WebM_(VP9+Opus).py") # webm output preset
+        bpy.ops.script.python_file_run(
+            filepath="C:\\Program Files\\Blender Foundation\\Blender 3.2\\3.2\\scripts\\presets\\ffmpeg\\WebM_(VP9+Opus).py"
+        )  # webm output preset
         return {"FINISHED"}
 
 

@@ -65,26 +65,26 @@ class AnimBin(BinProcess, BinWrite):
             self.anim_scripts[bone] = AnimScript(file, bone)
             self.anim_starts.append(bone)
         # self.virtual_offsets = [
-            # self.get_symbol_from_locations(
-                # {
-                    # "anim_script_{}{}": self.anim_starts,
-                    # "anim_offsets{1}": [self.anim_header[0]],
-                # },
-                # offset,
-                # size=4,
-            # )
-            # for offset in self.virtual_offsets
+        # self.get_symbol_from_locations(
+        # {
+        # "anim_script_{}{}": self.anim_starts,
+        # "anim_offsets{1}": [self.anim_header[0]],
+        # },
+        # offset,
+        # size=4,
+        # )
+        # for offset in self.virtual_offsets
         # ]
         # self.anim_offsets = [
-            # self.get_symbol_from_locations(
-                # {
-                    # "anim_offsets{1}": [self.anim_header[0]],
-                    # "anim_script_{}{}": self.anim_starts
-                # }, offset, size=4
-            # )
-            # for offset in self.anim_offsets
+        # self.get_symbol_from_locations(
+        # {
+        # "anim_offsets{1}": [self.anim_header[0]],
+        # "anim_script_{}{}": self.anim_starts
+        # }, offset, size=4
+        # )
+        # for offset in self.anim_offsets
         # ]
-    
+
     def decode_mode_1(self, file):
         self.texture_scroll_anims = []
         ranges = [offset for offset in self.anim_offsets if offset]
@@ -100,35 +100,33 @@ class AnimBin(BinProcess, BinWrite):
                     self.anim_starts.append(start)
                 head += 4
         # self.virtual_offsets = [
-            # self.get_symbol_from_locations(
-                # {
-                    # "anim_offsets{1}": [self.anim_header[0]],
-                    # "anim_script_{}{}": self.anim_starts,
-                    # "scroll_offsets{1}": [
-                        # min([off for off in self.anim_offsets if off])
-                    # ],
-                # },
-                # offset,
-                # size=4,
-            # )
-            # for offset in self.virtual_offsets
+        # self.get_symbol_from_locations(
+        # {
+        # "anim_offsets{1}": [self.anim_header[0]],
+        # "anim_script_{}{}": self.anim_starts,
+        # "scroll_offsets{1}": [
+        # min([off for off in self.anim_offsets if off])
+        # ],
+        # },
+        # offset,
+        # size=4,
+        # )
+        # for offset in self.virtual_offsets
         # ]
         # self.anim_offsets = [
-            # self.get_symbol_from_locations(
-                # {"scroll_offsets{1}": [ranges[0]]}, offset, size=4
-            # )
-            # for offset in self.anim_offsets
+        # self.get_symbol_from_locations(
+        # {"scroll_offsets{1}": [ranges[0]]}, offset, size=4
+        # )
+        # for offset in self.anim_offsets
         # ]
-    
+
     def decode_mode_2(self, file):
         self.anim_scripts[0] = AnimScript(file, self.anim_header[0])
 
     def Write(self, file):
         # write comment with file location
         if self.ptrs:
-            file.write(
-                f"//start 0x{self.ptrs[0]:X} - end 0x{self.ptrs[1]:X}\n{anim_data_includes}\n"
-            )
+            file.write(f"//start 0x{self.ptrs[0]:X} - end 0x{self.ptrs[1]:X}\n{anim_data_includes}\n")
         # write global include statements
 
         self.WriteDictStruct(
@@ -149,7 +147,7 @@ class AnimBin(BinProcess, BinWrite):
                 self.format_arr_ptr,
                 length=self.anim_header[2],
                 static=True,
-                prefix="&"
+                prefix="&",
             )
 
         if self.mode != 2:
@@ -160,7 +158,7 @@ class AnimBin(BinProcess, BinWrite):
                 self.format_arr_ptr,
                 length=len(self.anim_offsets),
                 static=True,
-                prefix="&"
+                prefix="&",
             )
 
         for anims in self.anim_scripts:
@@ -181,6 +179,7 @@ class AnimBin(BinProcess, BinWrite):
 
 class AnimScript(BinProcess, BinWrite):
     debug = False
+
     def __init__(self, file, start):
         self.file = file
         x = 0
@@ -215,17 +214,17 @@ class AnimScript(BinProcess, BinWrite):
             # I won't know which channel is what, at least for now
             num_chans = bin(transform).count("1")
             chan_transform = [ChannelTransform(transform, case, "Field") for i in range(num_chans)]
-            anim_cmd = AnimCmd(case, scale, chan_transform, transform_bitfield = transform)
+            anim_cmd = AnimCmd(case, scale, chan_transform, transform_bitfield=transform)
         # aforementioned cmds just have single transform/value
         elif case not in [0x0, 0x1, 0x2, 0xC, 0xD, 0xE]:
-            rotate_transform = FieldTransform(transform & 0x7, "rotation_euler", has_vel = (case in [0x5, 0x6]))
-            translate_transform = FieldTransform((transform & 0x70) >> 4, "location", has_vel = (case in [0x5, 0x6]))
-            scale_transform = FieldTransform((transform & 0x380) >> 7, "scale", has_vel = (case in [0x5, 0x6]))
-            base_transform = ChannelTransform(transform & 0x8, case, "Base", has_vel = (case in [0x5, 0x6]))
+            rotate_transform = FieldTransform(transform & 0x7, "rotation_euler", has_vel=(case in [0x5, 0x6]))
+            translate_transform = FieldTransform((transform & 0x70) >> 4, "location", has_vel=(case in [0x5, 0x6]))
+            scale_transform = FieldTransform((transform & 0x380) >> 7, "scale", has_vel=(case in [0x5, 0x6]))
+            base_transform = ChannelTransform(transform & 0x8, case, "Base", has_vel=(case in [0x5, 0x6]))
             transforms = [base_transform, rotate_transform, translate_transform, scale_transform]
-            anim_cmd = AnimCmd(case, scale, transforms, transform_bitfield = transform)
+            anim_cmd = AnimCmd(case, scale, transforms, transform_bitfield=transform)
         else:
-            anim_cmd = AnimCmd(case, scale, None, transform_bitfield = transform)
+            anim_cmd = AnimCmd(case, scale, None, transform_bitfield=transform)
         return anim_cmd
 
     def write(self, file):
@@ -300,13 +299,14 @@ class ChannelTransform(BinProcess):
             self.field = self.upt(0, ">4B", 4)
             return 4
 
+
 @dataclass
 class FieldFrame:
     path: str
     arr_index: int
     value: float
     vel: float
-    
+
     def rest_pos_relative(self, bone_rest_position: Matrix):
         vector_val = Vector()
         vector_val[self.arr_index] = self.value
@@ -315,7 +315,7 @@ class FieldFrame:
             self.value = new_val.translation[self.arr_index]
             return
         if self.path == "scale":
-            new_val = bone_rest_position.inverted() @ Matrix.LocRotScale(None, None, vector_val) 
+            new_val = bone_rest_position.inverted() @ Matrix.LocRotScale(None, None, vector_val)
             self.value = new_val.to_scale()[self.arr_index]
             return
         if self.path == "rotation_euler":
@@ -350,34 +350,38 @@ class FieldTransform(BinProcess):
     @property
     def fields(self):
         return self.x, self.y, self.z
-      
+
     @property
     def z_up_fields(self):
         return self.x, self.z, self.y
-        
+
     def vel_z_up_fields(self, scale):
         if self.name == "location":
-            return (Vector((self.vel_x, self.vel_z, self.vel_y)) * (1 / scale))
+            return Vector((self.vel_x, self.vel_z, self.vel_y)) * (1 / scale)
         else:
             return self.vel_x, self.vel_z, self.vel_y
-            
+
     def vel_fields(self, scale):
         if self.name == "location":
-            return (Vector((self.vel_x, self.vel_y, self.vel_z)) * (1 / scale))
+            return Vector((self.vel_x, self.vel_y, self.vel_z)) * (1 / scale)
         else:
             return self.vel_x, self.vel_y, self.vel_z
 
     def bpy_fields(self, scale: float):
         if self.name == "location":
-            return (Vector(self.fields) * (1 / scale))
+            return Vector(self.fields) * (1 / scale)
         elif self.name == "rotation_euler":
             return Vector(self.fields)
         else:
             return self.fields
 
     def transform_fields(self, scale: float):
-        return [FieldFrame(self.name, i, field, vel) for i, (field, use, vel) in enumerate(zip(self.bpy_fields(scale), self.fields, self.vel_fields(scale))) if self.exists(use)]
-      
+        return [
+            FieldFrame(self.name, i, field, vel)
+            for i, (field, use, vel) in enumerate(zip(self.bpy_fields(scale), self.fields, self.vel_fields(scale)))
+            if self.exists(use)
+        ]
+
     @property
     def write_fields(self):
         fields = []
@@ -403,13 +407,13 @@ class FieldTransform(BinProcess):
     def unpack_dat(self, dat: bytes):
         self.file = dat
         head = 0
-        
+
         def up_float(has_vel, head):
             if has_vel:
                 return self.upt(head, ">f", 4), self.upt(head + 4, ">f", 4), head + 8
             else:
                 return self.upt(head, ">f", 4), 0, head + 4
-        
+
         if self.exists(self.x):
             self.x, self.vel_x, head = up_float(self.has_vel, head)
         if self.exists(self.y):
@@ -479,19 +483,19 @@ class AnimCmd(BinProcess):
 
     def write_cmd_16(self, file):
         file.write(f"\t{anim_cmd_enums.get(self.cmd, self.cmd)}(0x{self.transform_bitfield:X}, {self.scale}),\n")
-    
+
     def write_cmd_15(self, file):
         file.write(f"\t{anim_cmd_enums.get(self.cmd, self.cmd)}(0x{self.transform_bitfield:X}, {self.scale}),\n")
 
     def write_cmd_14(self, file):
         file.write(f"\t{anim_cmd_enums.get(self.cmd, self.cmd)}(0x{self.transforms:X}),\n")
-        
+
     def write_cmd_12(self, file):
         file.write(f"\t{anim_cmd_enums.get(self.cmd, self.cmd)}(0x{self.transform_bitfield:X}, {self.scale}),\n")
 
     def write_cmd_2(self, file):
         file.write(f"\t{anim_cmd_enums.get(self.cmd, self.cmd)}({self.scale}),\n")
-    
+
     def write_cmd_0(self, file):
         file.write(f"\t{anim_cmd_enums.get(self.cmd, self.cmd)}(),\n")
 
@@ -511,17 +515,17 @@ class BpyAnim:
     anim_cmd_blocks = (0x3, 0x5, 0x8, 0xA, 0x12, 0x14)
     anim_cmd_lerps = (0x3, 0x4, 0x5, 0x6, 0x8, 0x9, 0x14, 0x15)
     anim_cmd_special = (0x0, 0x1, 0x2, 0xC, 0xD, 0xE, 0xF, 0x10, 0x11, 0x16, 0x17)
-    
+
     def __init__(self, root: bpy.types.Object, scale: float):
         self.root = root
         self.scale = scale
-    
+
     def add_keyframe(self, fcurve: bpy.types.FCurve, frame: int, value: float, handles: str = "VECTOR"):
         keyframe = fcurve.keyframe_points.insert(frame, value)
         keyframe.handle_left_type = handles
         keyframe.handle_right_type = handles
         return keyframe
-    
+
     # data paths go to loc/rot/scale, index to x/y/z
     def get_or_create_fcurve(self, action: bpy.types.Action, data_path: str, index: int):
         if fcurve := action.fcurves.find(data_path, index=index):
@@ -532,44 +536,53 @@ class BpyAnim:
             # fcurve.modifiers = "" # add in cycle mod here if required
             return fcurve
 
-    def convert_hermite_spline(self, cmd: AnimCmd, field_frame: FieldFrame, last_keyframe: bpy.types.Keyframe, cur_frame: int):
+    def convert_hermite_spline(
+        self, cmd: AnimCmd, field_frame: FieldFrame, last_keyframe: bpy.types.Keyframe, cur_frame: int
+    ):
         # only cmds 5 and 6 set the vel explicitly
         if cmd.cmd in [0x5, 0x6]:
             prev_vel = last_keyframe.handle_right
-            next_vel = Vector((cur_frame + (2/3*cmd.scale), field_frame.value - (field_frame.vel*cmd.scale/3)))
+            next_vel = Vector((cur_frame + (2 / 3 * cmd.scale), field_frame.value - (field_frame.vel * cmd.scale / 3)))
         # cusp cmds set a new right handle for starting keyframe, and set the next vel to 0
         elif cmd.cmd in [0x3, 0x4]:
             if cmd.scale != 0:
-                vel = (field_frame.value - last_keyframe.co.y)/cmd.scale
-                prev_vel = Vector((cur_frame + (2/3*cmd.scale), last_keyframe.co.y - (vel*cmd.scale/3)))
+                vel = (field_frame.value - last_keyframe.co.y) / cmd.scale
+                prev_vel = Vector((cur_frame + (2 / 3 * cmd.scale), last_keyframe.co.y - (vel * cmd.scale / 3)))
             else:
                 prev_vel = (last_keyframe.handle_right.x, 0)
-            next_vel = Vector((cur_frame + (2/3*cmd.scale), field_frame.value))
+            next_vel = Vector((cur_frame + (2 / 3 * cmd.scale), field_frame.value))
         # ease cmds inherit the prev vel and make the next one zero
         else:
             prev_vel = last_keyframe.handle_right
-            next_vel = Vector((cur_frame + (2/3*cmd.scale), field_frame.value))
-        
+            next_vel = Vector((cur_frame + (2 / 3 * cmd.scale), field_frame.value))
+
         last_keyframe.handle_left_type = "FREE"
         last_keyframe.handle_right_type = "FREE"
         last_keyframe.handle_right = prev_vel
-        
+
         return next_vel
-        
-    def parse_cmd(self, action: bpy.types.Action, pose_bone: bpy.types.Bone, bone_rest_position: Matrix, cmd: AnimCmd, cur_frame: int):
+
+    def parse_cmd(
+        self,
+        action: bpy.types.Action,
+        pose_bone: bpy.types.Bone,
+        bone_rest_position: Matrix,
+        cmd: AnimCmd,
+        cur_frame: int,
+    ):
         # check if this cmd is in the normal transform group or the meta group, 0x2 is pause so deal with first
         if cmd.cmd == 0x2:
             cur_frame += cmd.scale
             return cur_frame
-            
+
         if cmd.cmd in self.anim_cmd_special:
             # print(cmd, "not processing anim at this moment")
             return cur_frame
-        
+
         # FieldFrame for all the values the transform sets
         animated_fields = (field for transform in cmd.transforms for field in transform.transform_fields(self.scale))
-        
-        for field_frame in animated_fields:            
+
+        for field_frame in animated_fields:
             # adjust vals to rest pos relative
             field_frame.rest_pos_relative(bone_rest_position)
             fcurve = self.get_or_create_fcurve(action, pose_bone.path_from_id(field_frame.path), field_frame.arr_index)
@@ -578,35 +591,35 @@ class BpyAnim:
                 if fcurve.keyframe_points:
                     last_keyframe = fcurve.keyframe_points[-1]
                 else:
-                    last_keyframe = self.add_keyframe(fcurve, cur_frame, 0, handles = "FREE")
+                    last_keyframe = self.add_keyframe(fcurve, cur_frame, 0, handles="FREE")
                 # set prev interpolation to bezier
                 last_keyframe.interpolation = "BEZIER"
-                next_keyframe = self.add_keyframe(fcurve, cur_frame + cmd.scale, field_frame.value, handles = "FREE")
+                next_keyframe = self.add_keyframe(fcurve, cur_frame + cmd.scale, field_frame.value, handles="FREE")
                 next_keyframe.handle_left = self.convert_hermite_spline(cmd, field_frame, last_keyframe, cur_frame)
             # these would all be set cmds
             else:
                 keyframe = self.add_keyframe(fcurve, cur_frame + cmd.scale, field_frame.value)
                 keyframe.interpolation = "CONSTANT"
-            
+
         if cmd.cmd in self.anim_cmd_blocks:
             cur_frame += cmd.scale
-        
+
         return cur_frame
-    
+
     def add_anim_to_armature(self, anim_block: AnimBin, name: str):
         # only support this for now
-        if (anim_block.mode != 0):
+        if anim_block.mode != 0:
             return 0
-        
+
         # create anim data if there is none
         if not self.root.animation_data:
             anim_data = self.root.animation_data_create()
         else:
             anim_data = self.root.animation_data
-        
+
         # create a new action for this animation
         anim_data.action = bpy.data.actions.new(name)
-        
+
         # edit bones are evil and blender should feel bad
         def get_rest_pos(bone_index):
             self.root.select_set(True)
@@ -614,31 +627,30 @@ class BpyAnim:
             bpy.ops.object.mode_set(mode="EDIT", toggle=False)
             bone = self.root.data.edit_bones[bone_index]
             mat = bone.matrix
-            while(bone.parent is not None):
+            while bone.parent is not None:
                 mat = bone.parent.matrix.inverted() @ mat
                 bone = bone.parent
             bpy.ops.object.mode_set(mode="OBJECT", toggle=False)
-            return (transform_mtx_blender_to_n64() @ mat)
-        
+            return transform_mtx_blender_to_n64() @ mat
+
         # anim_scripts in order should map to the armature bones
         for bone_index, bone_offset in enumerate(anim_block.anim_offsets):
-            
             pose_bone = self.root.pose.bones[bone_index]
             script = anim_block.anim_scripts.get(bone_offset, None)
             if not script:
                 continue
             cur_frame = 1
-            
+
             # blender anims are rest pos relative, so the transform must account for that
             # keep in mind that pose bones are Y up!! (why)
             bone_rest_position = get_rest_pos(bone_index)
 
             print(f"bone start: {bone_index} rest pos {bone_rest_position}")
-            
+
             for cmd in script.cmds:
                 cur_frame = self.parse_cmd(anim_data.action, pose_bone, bone_rest_position, cmd, cur_frame)
         return cur_frame
-    
+
 
 # -------------------------------------------------------------------------------
 # Importer

@@ -27,6 +27,7 @@ from ..utility import (
 #    Classes
 # ------------------------------------------------------------------------
 
+
 # for selecting proper misc type of imp bin
 class MiscBinary(BinProcess):
     _vert_sig = (0x270F, 0x270F, 0x270F)
@@ -88,7 +89,10 @@ class LevelBinary(MiscBinary):
         )
         node.is_loop = node.path_node[4]
         self.path_nodes[num] = node
-        node.path_matrix = [self.upt(node.path_footer[3] + 12 * i, ">3f", 12) for i in range(node.path_footer[1] + (node.path_footer[0] >> 8))]
+        node.path_matrix = [
+            self.upt(node.path_footer[3] + 12 * i, ">3f", 12)
+            for i in range(node.path_footer[1] + (node.path_footer[0] >> 8))
+        ]
 
     def decode_col(self):
         tri_num = self.col_header[1]
@@ -200,9 +204,9 @@ class BpyNode:
         )
         cam.location = Vector((x, y, z)) - cam.parent.location
         # if all(kcs_cam.axis_locks):
-            # bpy.data.objects.remove(vol)
+        # bpy.data.objects.remove(vol)
         # else:
-            # vol.scale = (x, z, y)
+        # vol.scale = (x, z, y)
 
     def path_imp(self, path: bpy.types.Object, scale: float):
         kcs_node = path.data.KCS_node
@@ -226,7 +230,7 @@ class BpyNode:
         path_coords = self.path_matrix if not self.path_footer[0] & 0x200 else self.path_matrix[1:-1]
         first = Vector(path_coords[0])
         print(path_coords)
-        path.location = (transform_mtx_blender_to_n64().inverted() @ (Vector(first)/scale).to_4d()).xyz
+        path.location = (transform_mtx_blender_to_n64().inverted() @ (Vector(first) / scale).to_4d()).xyz
         for path_pt, spline_pt in zip(path_coords, spline.points):
             shifted_pt = (Vector(path_pt) - first) / scale
             spline_pt.co = transform_mtx_blender_to_n64().inverted() @ Vector(shifted_pt).to_4d()
@@ -439,7 +443,8 @@ class BpyCollision:
 
     def write_mats(self, obj: bpy.types.Object, kcs_triangles: tuple):
         def hash_to_color_reg(value, shift):
-            return ((value >> 16*shift) & 0xFFFF) / 0xFFFF
+            return ((value >> 16 * shift) & 0xFFFF) / 0xFFFF
+
         mat_dict = dict()
         for polygon, kcs_tri in zip(obj.data.polygons, kcs_triangles):
             if kcs_tri[9] == 8:
@@ -459,7 +464,7 @@ class BpyCollision:
                     hash_to_color_reg(color, 0),
                     hash_to_color_reg(color, 1),
                     hash_to_color_reg(color, 2),
-                    1
+                    1,
                 )
                 # only backface culling is an option
                 if kcs_tri[4] & 2 == 0:
@@ -625,7 +630,11 @@ class KCS_Level(BinWrite):
             if kcs_node.node.prev_node not in visited_nodes:
                 visited_nodes.add(kcs_node.node.prev_node)
                 return KCS_Level.walk_node_backwards(
-                    node_data, node_data.get(kcs_node.node.prev_node, None), target, distance + kcs_node.node_length, visited_nodes
+                    node_data,
+                    node_data.get(kcs_node.node.prev_node, None),
+                    target,
+                    distance + kcs_node.node_length,
+                    visited_nodes,
                 )
             else:
                 print(f"node loop detected, see path{visited_nodes}")
@@ -644,7 +653,11 @@ class KCS_Level(BinWrite):
             if kcs_node.node.next_node not in visited_nodes:
                 visited_nodes.add(kcs_node.node.next_node)
                 return KCS_Level.walk_node_forwards(
-                    node_data, node_data.get(kcs_node.node.next_node, None), target, distance + kcs_node.node_length, visited_nodes
+                    node_data,
+                    node_data.get(kcs_node.node.next_node, None),
+                    target,
+                    distance + kcs_node.node_length,
+                    visited_nodes,
                 )
             else:
                 print(f"node loop detected, see path{visited_nodes}")
@@ -1333,7 +1346,7 @@ def import_col_bin(bin_file: Path, context: bpy.types.Context, name: str):
     # decode the binary
     with open(bin_file, "rb") as level_settings_bin:
         LS_Block = MiscBinary(level_settings_bin.read())
-    
+
     # setup the root object and collection
     if context.scene.KCS_scene.use_collections:
         collision_collection = bpy.data.collections.new(name)
@@ -1342,7 +1355,7 @@ def import_col_bin(bin_file: Path, context: bpy.types.Context, name: str):
         collision_collection = context.scene.collection
     rt = make_empty(name, "PLAIN_AXES", collision_collection)
     rt.KCS_obj.KCS_obj_type = "Collision"
-    
+
     # write out the binary data to blender
     write = BpyCollision(rt, collision_collection)
     write.write_bpy_col(LS_Block, context.scene, context.scene.KCS_scene.scale)

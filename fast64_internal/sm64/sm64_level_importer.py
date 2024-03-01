@@ -962,7 +962,7 @@ class GraphNodes(DataParser):
     # these have no affect on the bpy
     def GEO_NODE_START(self, macro: Macro, depth: int):
         return self.continue_parse
-        
+
     def GEO_BACKGROUND(self, macro: Macro, depth: int):
         return self.continue_parse
 
@@ -1074,7 +1074,7 @@ class GeoLayout(GraphNodes):
             )
         self.stream = start
         self.parse_stream_from_start(geo_layout, start, 0)
-        
+
     def GEO_SCALE(self, macro: Macro, depth: int):
         scale = eval(macro.args[1]) / 0x10000
         geo_obj = self.setup_geo_obj("scale", self.scale, macro.args[0])
@@ -1288,7 +1288,7 @@ class GeoArmature(GraphNodes):
         geo_obj.func_param = int(macro.args[0])
         geo_obj.geo_func = macro.args[1]
         return self.continue_parse
-        
+
     def GEO_SHADOW(self, macro: Macro, depth: int):
         geo_bone = self.setup_geo_obj("shadow", self.shadow)
         geo_bone.shadow_solidity = hexOrDecInt(macro.args[1]) / 255
@@ -1357,6 +1357,7 @@ class GeoArmature(GraphNodes):
 # ------------------------------------------------------------------------
 #    Functions
 # ------------------------------------------------------------------------
+
 
 # parse aggregate files, and search for sm64 specific fast64 export name schemes
 def get_all_aggregates(aggregate: Path, filenames: Union[str, tuple[str]], root_path: Path) -> list[Path]:
@@ -1941,10 +1942,7 @@ class SM64_OT_Obj_Import(Operator):
 
 
 class ActorImport(PropertyGroup):
-    geo_layout_str: StringProperty(
-        name="geo_layout",
-        description="Name of GeoLayout"
-    )
+    geo_layout_str: StringProperty(name="geo_layout", description="Name of GeoLayout")
     folder_type: EnumProperty(
         name="Source",
         description="Whether the actor is from a level or from a group",
@@ -1953,111 +1951,107 @@ class ActorImport(PropertyGroup):
             ("levels", "levels", ""),
         ],
     )
-    group_preset: EnumProperty(
-        name="group preset",
-        description="The group you want to load geo from",
-        items=all_groups
-    )
+    group_preset: EnumProperty(name="group preset", description="The group you want to load geo from", items=all_groups)
     group_0_geo_enum: EnumProperty(
         name="group 0 geos",
         description="preset geos from vanilla in group 0",
-        items=[*group_0_geos, ("Custom", "Custom", "Custom")]
+        items=[*group_0_geos, ("Custom", "Custom", "Custom")],
     )
     group_1_geo_enum: EnumProperty(
-            name="group 1 geos",
-            description="preset geos from vanilla in group 1",
-            items=[*group_1_geos, ("Custom", "Custom", "Custom")]
-        )
+        name="group 1 geos",
+        description="preset geos from vanilla in group 1",
+        items=[*group_1_geos, ("Custom", "Custom", "Custom")],
+    )
     group_2_geo_enum: EnumProperty(
-            name="group 2 geos",
-            description="preset geos from vanilla in group 2",
-            items=[*group_2_geos, ("Custom", "Custom", "Custom")]
-        )
+        name="group 2 geos",
+        description="preset geos from vanilla in group 2",
+        items=[*group_2_geos, ("Custom", "Custom", "Custom")],
+    )
     group_3_geo_enum: EnumProperty(
-            name="group 3 geos",
-            description="preset geos from vanilla in group 3",
-            items=[*group_3_geos, ("Custom", "Custom", "Custom")]
-        )
+        name="group 3 geos",
+        description="preset geos from vanilla in group 3",
+        items=[*group_3_geos, ("Custom", "Custom", "Custom")],
+    )
     group_4_geo_enum: EnumProperty(
-            name="group 4 geos",
-            description="preset geos from vanilla in group 4",
-            items=[*group_4_geos, ("Custom", "Custom", "Custom")]
-        )
+        name="group 4 geos",
+        description="preset geos from vanilla in group 4",
+        items=[*group_4_geos, ("Custom", "Custom", "Custom")],
+    )
     group_5_geo_enum: EnumProperty(
-            name="group 5 geos",
-            description="preset geos from vanilla in group 5",
-            items=[*group_5_geos, ("Custom", "Custom", "Custom")]
-        )
+        name="group 5 geos",
+        description="preset geos from vanilla in group 5",
+        items=[*group_5_geos, ("Custom", "Custom", "Custom")],
+    )
     group_6_geo_enum: EnumProperty(
-            name="group 6 geos",
-            description="preset geos from vanilla in group 6",
-            items=[*group_6_geos, ("Custom", "Custom", "Custom")]
-        )
+        name="group 6 geos",
+        description="preset geos from vanilla in group 6",
+        items=[*group_6_geos, ("Custom", "Custom", "Custom")],
+    )
     group_7_geo_enum: EnumProperty(
-            name="group 7 geos",
-            description="preset geos from vanilla in group 7",
-            items=[*group_7_geos, ("Custom", "Custom", "Custom")]
-        )
+        name="group 7 geos",
+        description="preset geos from vanilla in group 7",
+        items=[*group_7_geos, ("Custom", "Custom", "Custom")],
+    )
     group_8_geo_enum: EnumProperty(
-            name="group 8 geos",
-            description="preset geos from vanilla in group 8",
-            items=[*group_8_geos, ("Custom", "Custom", "Custom")]
-        )
+        name="group 8 geos",
+        description="preset geos from vanilla in group 8",
+        items=[*group_8_geos, ("Custom", "Custom", "Custom")],
+    )
     group_9_geo_enum: EnumProperty(
-            name="group 9 geos",
-            description="preset geos from vanilla in group 9",
-            items=[*group_9_geos, ("Custom", "Custom", "Custom")]
-        )
+        name="group 9 geos",
+        description="preset geos from vanilla in group 9",
+        items=[*group_9_geos, ("Custom", "Custom", "Custom")],
+    )
     group_10_geo_enum: EnumProperty(
-            name="group 10 geos",
-            description="preset geos from vanilla in group 10",
-            items=[*group_10_geos, ("Custom", "Custom", "Custom")]
-        )
+        name="group 10 geos",
+        description="preset geos from vanilla in group 10",
+        items=[*group_10_geos, ("Custom", "Custom", "Custom")],
+    )
     group_11_geo_enum: EnumProperty(
-            name="group 11 geos",
-            description="preset geos from vanilla in group 11",
-            items=[*group_11_geos, ("Custom", "Custom", "Custom")]
-        )
+        name="group 11 geos",
+        description="preset geos from vanilla in group 11",
+        items=[*group_11_geos, ("Custom", "Custom", "Custom")],
+    )
     group_12_geo_enum: EnumProperty(
-            name="group 12 geos",
-            description="preset geos from vanilla in group 12",
-            items=[*group_12_geos, ("Custom", "Custom", "Custom")]
-        )
+        name="group 12 geos",
+        description="preset geos from vanilla in group 12",
+        items=[*group_12_geos, ("Custom", "Custom", "Custom")],
+    )
     group_13_geo_enum: EnumProperty(
-            name="group 13 geos",
-            description="preset geos from vanilla in group 13",
-            items=[*group_13_geos, ("Custom", "Custom", "Custom")]
-        )
+        name="group 13 geos",
+        description="preset geos from vanilla in group 13",
+        items=[*group_13_geos, ("Custom", "Custom", "Custom")],
+    )
     group_14_geo_enum: EnumProperty(
-            name="group 14 geos",
-            description="preset geos from vanilla in group 14",
-            items=[*group_14_geos, ("Custom", "Custom", "Custom")]
-        )
+        name="group 14 geos",
+        description="preset geos from vanilla in group 14",
+        items=[*group_14_geos, ("Custom", "Custom", "Custom")],
+    )
     group_15_geo_enum: EnumProperty(
-            name="group 15 geos",
-            description="preset geos from vanilla in group 15",
-            items=[*group_15_geos, ("Custom", "Custom", "Custom")]
-        )
+        name="group 15 geos",
+        description="preset geos from vanilla in group 15",
+        items=[*group_15_geos, ("Custom", "Custom", "Custom")],
+    )
     group_16_geo_enum: EnumProperty(
-            name="group 16 geos",
-            description="preset geos from vanilla in group 16",
-            items=[*group_16_geos, ("Custom", "Custom", "Custom")]
-        )
+        name="group 16 geos",
+        description="preset geos from vanilla in group 16",
+        items=[*group_16_geos, ("Custom", "Custom", "Custom")],
+    )
     group_17_geo_enum: EnumProperty(
-            name="group 17 geos",
-            description="preset geos from vanilla in group 17",
-            items=[*group_17_geos, ("Custom", "Custom", "Custom")]
-        )
+        name="group 17 geos",
+        description="preset geos from vanilla in group 17",
+        items=[*group_17_geos, ("Custom", "Custom", "Custom")],
+    )
     common_0_geo_enum: EnumProperty(
-            name="common 0 geos",
-            description="preset geos from vanilla in common 0",
-            items=[*common_0_geos, ("Custom", "Custom", "Custom")]
-        )
+        name="common 0 geos",
+        description="preset geos from vanilla in common 0",
+        items=[*common_0_geos, ("Custom", "Custom", "Custom")],
+    )
     common_1_geo_enum: EnumProperty(
-            name="common 1 geos",
-            description="preset geos from vanilla in common 1",
-            items=[*common_1_geos, ("Custom", "Custom", "Custom")]
-        )
+        name="common 1 geos",
+        description="preset geos from vanilla in common 1",
+        items=[*common_1_geos, ("Custom", "Custom", "Custom")],
+    )
     prefix_custom: StringProperty(
         name="Prefix",
         description="Prefix before expected aggregator files like script.c, leveldata.c and geo.c. Enter group name if not using dropdowns.",
@@ -2071,7 +2065,7 @@ class ActorImport(PropertyGroup):
     target: StringProperty(
         name="Target", description="The platform target for any #ifdefs in code", default="TARGET_N64"
     )
-    
+
     @property
     def geo_group_name(self):
         if self.group_preset == "Custom":
@@ -2082,21 +2076,21 @@ class ActorImport(PropertyGroup):
             return "common_1_geo_enum"
         else:
             return f"group_{self.group_preset.removeprefix('group')}_geo_enum"
-    
+
     @property
     def prefix(self):
         if self.folder_type == "levels" or self.group_preset == "custom":
             return self.prefix_custom
         else:
             return self.group_preset
-    
+
     @property
     def geo_layout(self):
         if self.folder_type == "levels" or self.group_preset == "custom":
             return self.geo_layout_str
         else:
             return getattr(self, self.geo_group_name)
-    
+
     def draw(self, layout: bpy.types.UILayout):
         layout.prop(self, "folder_type")
         layout.prop(self, "group_preset")
@@ -2121,7 +2115,9 @@ class LevelImport(PropertyGroup):
         default="",
     )
     entry: StringProperty(
-        name="Entrypoint", description="The name of the level script entry variable. Levelname is put between braces.", default="level_{}_entry"
+        name="Entrypoint",
+        description="The name of the level script entry variable. Levelname is put between braces.",
+        default="level_{}_entry",
     )
     version: EnumProperty(
         name="Version",
@@ -2142,7 +2138,7 @@ class LevelImport(PropertyGroup):
     use_collection: BoolProperty(
         name="use_collection", description="Make new collections to organzie content during imports", default=True
     )
-    
+
     def draw(self, layout: bpy.types.UILayout):
         layout.prop(self, "level")
         layout.prop(self, "entry")
@@ -2153,6 +2149,7 @@ class LevelImport(PropertyGroup):
         row.prop(self, "force_new_tex")
         row.prop(self, "as_obj")
         row.prop(self, "use_collection")
+
 
 # ------------------------------------------------------------------------
 #    Panels

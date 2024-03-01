@@ -39,6 +39,7 @@ def UpdateEnt(objprop: EntProp, context: bpy.types.Context):
 #    Scene Properties
 # ------------------------------------------------------------------------
 
+
 # World
 class StageProp(PropertyGroup):
     world: IntProperty(name="World", description="World to place level in", default=0, min=0, max=6)
@@ -93,13 +94,20 @@ class KCS_Scene_Props(PropertyGroup):
         name="Format", description="The file format for data", items=[("binary", "binary", ""), ("C", "C", "")]
     )
     clean_up: BoolProperty(name="Clean Up", description="Post process imports to be cleaner", default=True)
-    import_armature: BoolProperty(name="Import Armature", description="Import Gfx as an Armature insted of an Ojbect hierarchy", default=True)
-    use_collections: BoolProperty(name="Use Collections", description="Places imports into their own collection based on general type", default=True)
+    import_armature: BoolProperty(
+        name="Import Armature", description="Import Gfx as an Armature insted of an Ojbect hierarchy", default=True
+    )
+    use_collections: BoolProperty(
+        name="Use Collections",
+        description="Places imports into their own collection based on general type",
+        default=True,
+    )
 
 
 # ------------------------------------------------------------------------
 #    Node Properties
 # ------------------------------------------------------------------------
+
 
 # on a path
 class NodeProp(PropertyGroup):
@@ -250,6 +258,7 @@ class CamProp(PropertyGroup):
 #    Collision Properties
 # ------------------------------------------------------------------------
 
+
 # col tri material
 class ColProp(PropertyGroup):
     norm_type: IntProperty(name="Norm Type", description="Bitwise Normal Type", default=1, min=0)
@@ -287,6 +296,7 @@ class MeshProp(PropertyGroup):
 # ------------------------------------------------------------------------
 #    Object Properties
 # ------------------------------------------------------------------------
+
 
 # obj classification
 class ObjProp(PropertyGroup):
@@ -329,6 +339,7 @@ class LvlProp(PropertyGroup):
 # ------------------------------------------------------------------------
 #    Graphics Properties
 # ------------------------------------------------------------------------
+
 
 # a minimalist texture prop. Only requires a source
 class TextureProp(PropertyGroup):

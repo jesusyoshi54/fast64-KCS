@@ -24,6 +24,7 @@ from ..utility_importer import *
 #    Classes
 # ------------------------------------------------------------------------
 
+
 # will format light struct data passed
 class Lights1:
     def __init__(self, name: str, data_str: str):
@@ -317,7 +318,7 @@ class Mat:
             f3d.combiner2.B_alpha = self.Combiner[13]
             f3d.combiner2.C_alpha = self.Combiner[14]
             f3d.combiner2.D_alpha = self.Combiner[15]
-    
+
     def eval_tile_flags(self, flags: str):
         if not flags:
             return []
@@ -379,7 +380,7 @@ class DL(DataParser):
         self.Ambient_t = {}
         self.Lights1 = {}
         self.Textures = {}
-        self.VertBuff = [None] * 32 # if None vert is unloaded
+        self.VertBuff = [None] * 32  # if None vert is unloaded
         self.NewMat = 1
         if not lastmat:
             self.LastMat = Mat()
@@ -411,7 +412,7 @@ class DL(DataParser):
     # you will need to apply material settings after this
     def apply_materials_to_mesh(self, obj: bpy.types.Object, mesh: bpy.types.Mesh):
         uv_map, vertex_color, vertex_alpha = self.setup_mesh_attrs(obj)
-        new_index = -1 
+        new_index = -1
         for index, tri in enumerate(mesh.polygons):
             next_mat = self.Mats.get(index, None)
             if next_mat is not None or len(mesh.materials) == 0:
@@ -445,9 +446,17 @@ class DL(DataParser):
         if not vertex_alpha:
             vertex_alpha = obj.data.color_attributes.new(name="Alpha", type=enum, domain="CORNER")
         return uv_map, vertex_color, vertex_alpha
-    
+
     # applies uv and vcol data as well as material index
-    def format_new_tri(self, new_index: int, mesh: bpy.types.Mesh, tri: bpy.types.MeshPolygon, uv_map: bpy.types.MeshUVLoopLayer, vertex_color: bpy.types.FloatColorAttribute, vertex_alpha: bpy.types.FloatColorAttribute):
+    def format_new_tri(
+        self,
+        new_index: int,
+        mesh: bpy.types.Mesh,
+        tri: bpy.types.MeshPolygon,
+        uv_map: bpy.types.MeshUVLoopLayer,
+        vertex_color: bpy.types.FloatColorAttribute,
+        vertex_alpha: bpy.types.FloatColorAttribute,
+    ):
         tri.material_index = new_index
         # Get texture size or assume 32, 32 otherwise
         image = mesh.materials[new_index].f3d_mat.tex0.tex
@@ -479,7 +488,7 @@ class DL(DataParser):
         self.reset_parser(branched_dl)
         self.parse_stream(NewDL, branched_dl)
         return self.break_parse
-        
+
     def gsSPBranchLessZraw(self, macro: Macro):
         NewDL = self.Gfx.get(branched_dl := macro.args[0])
         if not NewDL:
@@ -539,19 +548,19 @@ class DL(DataParser):
         val = hexOrDecInt(macro.args[2])
         # if it is None, something weird, or screenspace I won't edit it
         if where == "ST":
-            uv = (val >> 16)& 0xFFFF, val & 0xFFFF
+            uv = (val >> 16) & 0xFFFF, val & 0xFFFF
             self.Verts.append(self.Verts[vtx])
             self.UVs.append(uv)
             self.VCs.append(self.VCs[vtx])
             self.VertBuff[hexOrDecInt(macro.args[0])] = len(self.Verts)
         elif where == "RGBA":
-            vertex_col = [(val >> 8*i)&0xFF for i in range(4)].reverse()
+            vertex_col = [(val >> 8 * i) & 0xFF for i in range(4)].reverse()
             self.Verts.append(self.Verts[vtx])
             self.UVs.append(self.UVs[vtx])
             self.VCs.append(vertex_col)
             self.VertBuff[hexOrDecInt(macro.args[0])] = len(self.Verts)
         return self.continue_parse
-    
+
     def gsSP2Triangles(self, macro: Macro):
         self.make_new_material()
         args = [hexOrDecInt(a) for a in macro.args]
@@ -654,7 +663,7 @@ class DL(DataParser):
         self.NewMat = 1
         self.LastMat.env_color = macro.args
         return self.continue_parse
-        
+
     def gsDPSetBlendColor(self, macro: Macro):
         self.NewMat = 1
         self.LastMat.blend_color = macro.args
@@ -711,58 +720,58 @@ class DL(DataParser):
         self.NewMat = 1
         self.LastMat.Combiner = macro.args
         return self.continue_parse
-    
+
     # some independent other mode settings
     def gsDPSetTexturePersp(self, macro: Macro):
         self.NewMat = 1
         self.LastMat.other_mode["g_mdsft_textpersp"] = macro.args[0]
         return self.continue_parse
-        
+
     def gsDPSetDepthSource(self, macro: Macro):
         self.NewMat = 1
         self.LastMat.other_mode["g_mdsft_zsrcsel"] = macro.args[0]
         return self.continue_parse
-        
+
     def gsDPSetColorDither(self, macro: Macro):
         self.NewMat = 1
         self.LastMat.other_mode["g_mdsft_rgb_dither"] = macro.args[0]
         return self.continue_parse
-        
+
     def gsDPSetAlphaDither(self, macro: Macro):
         self.NewMat = 1
         self.LastMat.other_mode["g_mdsft_alpha_dither"] = macro.args[0]
         return self.continue_parse
-        
+
     def gsDPSetCombineKey(self, macro: Macro):
         self.NewMat = 1
         self.LastMat.other_mode["g_mdsft_combkey"] = macro.args[0]
         return self.continue_parse
-        
+
     def gsDPSetTextureConvert(self, macro: Macro):
         self.NewMat = 1
         self.LastMat.other_mode["g_mdsft_textconv"] = macro.args[0]
         return self.continue_parse
-        
+
     def gsDPSetTextureFilter(self, macro: Macro):
         self.NewMat = 1
         self.LastMat.other_mode["g_mdsft_text_filt"] = macro.args[0]
         return self.continue_parse
-        
+
     def gsDPSetTextureLOD(self, macro: Macro):
         self.NewMat = 1
         self.LastMat.other_mode["g_mdsft_textlod"] = macro.args[0]
         return self.continue_parse
-        
+
     def gsDPSetTextureDetail(self, macro: Macro):
         self.NewMat = 1
         self.LastMat.other_mode["g_mdsft_textdetail"] = macro.args[0]
         return self.continue_parse
-        
+
     def gsDPPipelineMode(self, macro: Macro):
         self.NewMat = 1
         self.LastMat.other_mode["g_mdsft_pipeline"] = macro.args[0]
         return self.continue_parse
-        
+
     def gsDPSetAlphaCompare(self, macro: Macro):
         self.NewMat = 1
         self.LastMat.other_mode["g_mdsft_alpha_compare"] = macro.args[0]
@@ -798,7 +807,7 @@ class DL(DataParser):
             )
             return None
         return self.continue_parse
-        
+
     def gsDPLoadTLUTCmd(self, macro: Macro):
         try:
             tex = self.LastMat.loadtex
@@ -868,7 +877,7 @@ class DL(DataParser):
     # syncs need no processing
     def gsSPCullDisplayList(self, macro: Macro):
         return self.continue_parse
-        
+
     def gsDPPipeSync(self, macro: Macro):
         return self.continue_parse
 
@@ -883,10 +892,10 @@ class DL(DataParser):
 
     def gsSPCullDisplayList(self, macro: Macro):
         return self.continue_parse
-        
+
     def gsDPSetTextureLUT(self, macro: Macro):
         return self.continue_parse
-        
+
     def gsDPNoOp(self, macro: Macro):
         return self.continue_parse
 
@@ -895,19 +904,21 @@ class DL(DataParser):
             self.NewMat = 0
             self.Mats[len(self.Tris)] = [self.LastMat, None]
             self.LastMat = deepcopy(self.LastMat)  # for safety
-   
+
     def parse_tri(self, Tri: Sequence[int]):
         return [self.VertBuff[a] for a in Tri]
-        
+
     def parse_vert(self, Vert: str):
         v = Vert.replace("{", "").replace("}", "").split(",")
+
         def num(value):
             return [eval(a) for a in value]
+
         pos = num(v[:3])
         uv = num(v[4:6])
         vc = num(v[6:10])
         return [pos, uv, vc]
-        
+
     def eval_image_frac(self, arg: Union[str, Number]):
         if type(arg) == int:
             return arg
@@ -925,7 +936,7 @@ class DL(DataParser):
         if mod_loc == None:
             mod_loc = arg
         return mod_loc.removeprefix("G_MWO_POINT_")
-        
+
     def eval_tile_enum(self, arg: Union[str, Number]):
         # only 0 and 7 have enums, other stuff just uses int (afaik)
         Tiles = {

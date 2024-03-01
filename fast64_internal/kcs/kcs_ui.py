@@ -21,6 +21,7 @@ from .kcs_operators import *
 #    Panels
 # ------------------------------------------------------------------------
 
+
 # viewport details panel that sets global IO settings
 class KCS_PROP_PT_Panel(Panel):
     bl_label = "KCS Props"

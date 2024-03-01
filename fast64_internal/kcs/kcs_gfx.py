@@ -127,10 +127,10 @@ class Tex_Scroll(BinProcess, BinWrite):
 
 # used to parse imports with specific kirby information, works on entire layouts
 class KCS_F3d(DL):
-    def __init__(self, last_mat = None):
+    def __init__(self, last_mat=None):
         self.last_layout = None
         self.cur_geo = None
-        super().__init__(lastmat = last_mat)
+        super().__init__(lastmat=last_mat)
 
     # the dl stream is already split into a tuple of name, args so
     # I'll alter the parsing bhv to reflect that
@@ -197,7 +197,7 @@ class KCS_F3d(DL):
             self.LastMat.tex_scale = (scr.scroll.xScale, scr.scroll.yScale)
 
     # recursively parse the display list in order to return a bunch of model data
-    def get_data_from_dl(self, Geo, layout, last_mat = None):
+    def get_data_from_dl(self, Geo, layout, last_mat=None):
         self.new_mesh_setup()
         self.NewMat = 0
         self.cur_geo = Geo
@@ -218,9 +218,9 @@ class KCS_F3d(DL):
         else:
             scr_num = (eval(macro.args[0]) & 0xFFFF) // 8
             self.insert_scroll_dyn_dl(self.cur_geo, self.last_layout, scr_num)
-            
+
         return self.break_parse
-        
+
     def gsSPBranchLessZraw(self, macro: Macro):
         if seg4_ptr := self.eval_dl_segptr(macro.args[0]):
             self.reset_parser(seg4_ptr)
@@ -228,7 +228,7 @@ class KCS_F3d(DL):
         else:
             scr_num = (eval(macro.args[0]) & 0xFFFF) // 8
             self.insert_scroll_dyn_dl(self.cur_geo, self.last_layout, scr_num)
-            
+
         return self.continue_parse
 
     def gsSPDisplayList(self, macro: Macro):
@@ -239,7 +239,7 @@ class KCS_F3d(DL):
             scr_num = (eval(macro.args[0]) & 0xFFFF) // 8
             self.insert_scroll_dyn_dl(self.cur_geo, self.last_layout, scr_num)
         return self.continue_parse
-        
+
     def gsSPVertex(self, macro: Macro):
         args = [int(a) for a in macro.args]
         for index, vert_buf_pos in enumerate(range(args[2], args[2] + args[1], 1)):
@@ -249,7 +249,7 @@ class KCS_F3d(DL):
         self.UVs.extend(self.cur_geo.vertices.UVs[args[0] : args[0] + args[1]])
         self.VCs.extend(self.cur_geo.vertices.VCs[args[0] : args[0] + args[1]])
         return self.continue_parse
-        
+
     def gsDPSetTextureImage(self, macro: Macro):
         self.NewMat = 1
         Timg = (eval(macro.args[3]) >> 16, eval(macro.args[3]) & 0xFFFF)
@@ -355,7 +355,7 @@ class GeoBinary(BinProcess):
         self.file = file
         self.main_header = self.upt(0, ">8L", 32)
         self.scale = scale
-    
+
     def decode_geo_block(self):
         self.get_tex_scrolls()
         self.DLs = (
@@ -629,8 +629,10 @@ class BpyGeo:
         obj.select_set(True)
         bpy.context.view_layer.objects.active = obj
         bpy.ops.object.mode_set(mode="EDIT", toggle=False)
-    
-    def apply_mesh_dat_to_obj(self, model_data: KCS_F3d, obj: bpy.types.Object, mesh: bpy.types.Mesh, tex_path: Path, cleanup: bool = True):
+
+    def apply_mesh_dat_to_obj(
+        self, model_data: KCS_F3d, obj: bpy.types.Object, mesh: bpy.types.Mesh, tex_path: Path, cleanup: bool = True
+    ):
         model_data.apply_f3d_mesh_dat(obj, mesh, tex_path)
         # cleanup
         mesh.validate()
@@ -643,30 +645,32 @@ class BpyGeo:
             bpy.ops.object.mode_set(mode="EDIT")
             bpy.ops.mesh.remove_doubles()
             bpy.ops.object.mode_set(mode="OBJECT")
-            
-    def update_transform_stack(self, layout: Layout, transform_stack: list[bpy.types.Object, Matrix], stack_index: int, stack_item: Any):
+
+    def update_transform_stack(
+        self, layout: Layout, transform_stack: list[bpy.types.Object, Matrix], stack_index: int, stack_item: Any
+    ):
         # set the transform
         cur_transform = Matrix.LocRotScale(layout.translation, Euler(layout.rotation), layout.scale)
-        
-        depth = (layout.depth&0xFF)
-        
+
+        depth = layout.depth & 0xFF
+
         # adjust stack
         if depth >= stack_index:
             transform_stack.append([])
             stack_index = depth + 1
         else:
-            transform_stack = transform_stack[:depth + 2]
+            transform_stack = transform_stack[: depth + 2]
             stack_index = depth + 1
         # change the top of the stack to be the parent @ layout transform
         cur_transform = transform_stack[stack_index - 1][1] @ cur_transform
         transform_stack[stack_index] = [stack_item, cur_transform]
         return transform_stack, stack_index
-    
+
     def add_bone_with_transform(self, cur_transform: Matrix, name: str, parent_bone: str):
         self.enter_edit_mode(self.rt)
         edit_bone = self.rt.data.edit_bones.new(name)
         # give it a non zero length
-        location = cur_transform.to_translation() * (1/self.scale)
+        location = cur_transform.to_translation() * (1 / self.scale)
         edit_bone.head = location
         edit_bone.tail = location + Vector((0, 0, 0.1))
         # this is just visual to make the bones the same size, bones aren't actually bendy
@@ -682,11 +686,11 @@ class BpyGeo:
                 edit_bone.use_connect = True
         bpy.ops.object.mode_set(mode="OBJECT", toggle=False)
         self.rt.pose.bones[name].rotation_mode = "XYZ"
-    
+
     def write_bpy_armature_from_geo(self, name: str, cls: GeoBinary, tex_path: Path, collection: bpy.types.Collection):
         # for now, do basic import, each layout is an object
         transform_stack: list[str, Matrix] = [["", yUpToZUp]]
-        stack_index = 0 # everything will go on root
+        stack_index = 0  # everything will go on root
         last_mat = None
         # create dict of models so I can reuse model dat as needed (usually for blocks)
         parsed_models = dict()
@@ -713,22 +717,24 @@ class BpyGeo:
                 collection.objects.link(obj)
                 # set KCS props of obj
                 obj.KCS_mesh.mesh_type = "Graphics"
-                self.apply_mesh_dat_to_obj(kcs_f3d, obj, mesh, tex_path, cleanup = bpy.context.scene.KCS_scene.clean_up)
+                self.apply_mesh_dat_to_obj(kcs_f3d, obj, mesh, tex_path, cleanup=bpy.context.scene.KCS_scene.clean_up)
             else:
                 obj = None
-            
-            transform_stack, stack_index = self.update_transform_stack(layout, transform_stack, stack_index, layout_name)
+
+            transform_stack, stack_index = self.update_transform_stack(
+                layout, transform_stack, stack_index, layout_name
+            )
             cur_transform = transform_stack[stack_index][1]
-            
+
             # make the bone
             self.add_bone_with_transform(cur_transform, layout_name, transform_stack[stack_index - 1][0])
-            
+
             if obj:
-                obj.matrix_world = cur_transform * (1/self.scale)
+                obj.matrix_world = cur_transform * (1 / self.scale)
                 mesh_objs.append(obj)
                 vertex_group = obj.vertex_groups.new(name=layout_name)
                 vertex_group.add([vert.index for vert in obj.data.vertices], 1, "ADD")
-        
+
         # merge and deform objects
         override = {**bpy.context.copy(), "selected_editable_objects": mesh_objs, "active_object": mesh_objs[0]}
         with bpy.context.temp_override(**override):
@@ -737,11 +743,11 @@ class BpyGeo:
         # armature deform
         mod = mesh_objs[0].modifiers.new("deform", "ARMATURE")
         mod.object = self.rt
-    
+
     def write_bpy_gfx_from_geo(self, name: str, cls: GeoBinary, tex_path: Path, collection: bpy.types.Collection):
         # for now, do basic import, each layout is an object
         transform_stack: list[bpy.types.Object, Matrix] = [[self.rt, yUpToZUp]]
-        stack_index = 0 # everything will go on root
+        stack_index = 0  # everything will go on root
         last_mat = None
         # create dict of models so I can reuse model dat as needed (usually for blocks)
         parsed_models = dict()
@@ -766,18 +772,18 @@ class BpyGeo:
                 collection.objects.link(obj)
                 # set KCS props of obj
                 obj.KCS_mesh.mesh_type = "Graphics"
-                self.apply_mesh_dat_to_obj(kcs_f3d, obj, mesh, tex_path, cleanup = bpy.context.scene.KCS_scene.clean_up)
+                self.apply_mesh_dat_to_obj(kcs_f3d, obj, mesh, tex_path, cleanup=bpy.context.scene.KCS_scene.clean_up)
             # empty transform
             else:
                 obj = make_empty(f"{name} {layout.depth} {i}", "PLAIN_AXES", collection)
                 # set KCS props of obj
                 obj.KCS_mesh.mesh_type = "Graphics"
-            
-            transform_stack, stack_index  = self.update_transform_stack(layout, transform_stack, stack_index, obj)
+
+            transform_stack, stack_index = self.update_transform_stack(layout, transform_stack, stack_index, obj)
             cur_transform = transform_stack[stack_index][1]
-            
+
             parentObject(transform_stack[stack_index - 1][0], obj, keep=1)
-            obj.matrix_world = cur_transform * (1/self.scale)
+            obj.matrix_world = cur_transform * (1 / self.scale)
 
     # create the fModel cls and populate it with layouts based on child objects
     def init_fModel_from_bpy(self):
@@ -903,7 +909,15 @@ class EntryPoint(BinWrite):
 
     def to_c(self):
         CData = KCS_Cdata()
-        self.write_arr(CData, "struct EntryPoint", f"EntryPoint_{self.index}", self.targets, self.format_arr, outer_only=True, length=len(self.targets))
+        self.write_arr(
+            CData,
+            "struct EntryPoint",
+            f"EntryPoint_{self.index}",
+            self.targets,
+            self.format_arr,
+            outer_only=True,
+            length=len(self.targets),
+        )
         # add pointers
         self.ptr_obj(self, CData, f"&EntryPoint_{self.index}")
         return CData
@@ -1086,6 +1100,7 @@ def export_geo_c(name: str, obj: bpy.types.Object, context: bpy.types.Context):
 #    Importer
 # ------------------------------------------------------------------------
 
+
 def import_geo_bin_anims(bin_file: Path, context: bpy.types.Context, base_path: Path, name: str):
     with open(bin_file, "rb") as geo_bin:
         geo_block = GeoBinary(geo_bin.read(), context.scene.KCS_scene.scale)
@@ -1099,13 +1114,14 @@ def import_geo_bin_anims(bin_file: Path, context: bpy.types.Context, base_path: 
     # set the scene end frames
     context.scene.frame_end = max_frame
 
+
 @time_func
 def import_geo_bin(bin_file: Path, context: bpy.types.Context, name: str, path: Path):
     # decode geo block
     with open(bin_file, "rb") as geo_bin:
         geo_block = GeoBinary(geo_bin.read(), context.scene.KCS_scene.scale)
         geo_block.decode_geo_block()
-    
+
     # setup the root object and root collection
     if context.scene.KCS_scene.use_collections:
         gfx_collection = bpy.data.collections.new(name)
@@ -1119,7 +1135,7 @@ def import_geo_bin(bin_file: Path, context: bpy.types.Context, name: str, path: 
     else:
         root = make_empty(name, "PLAIN_AXES", gfx_collection)
         root.KCS_obj.KCS_obj_type = "Graphics"
-    
+
     # write the data out to blender
     write = BpyGeo(root, context.scene.KCS_scene.scale)
     if context.scene.KCS_scene.import_armature:

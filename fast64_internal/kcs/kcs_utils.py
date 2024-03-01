@@ -23,6 +23,7 @@ from ..utility import (
 #    Decorators
 # ------------------------------------------------------------------------
 
+
 # time a function, use as a decorator
 def time_func(func: callable):
     # This function shows the execution time of
@@ -553,6 +554,7 @@ def anim_over_frames(base_obj: object, data_path: str, keys: list, step: int, st
 #    Helper Functions
 # ------------------------------------------------------------------------
 
+
 # given an iterable, this searches for an item that has a certain marking
 # attribute, returns None if not found
 def find_item_from_iterable(iterable: Sequence, attr: str, value: object):
@@ -610,6 +612,7 @@ def make_mesh_data(name: str, data: tuple("vertices", "edges", "triangles")):
 # also has support for macros, so it will unroll them given a list of macro defs, otherwise will return as is
 
 # this will only do one value, which is a string representation of the struct, use list comp for an array of structs
+
 
 # struct dict will contain names of the args, and values of this dict will tell me the delims via regex, recursion using dicts
 def process_struct(struct_dict: dict[str, type], macros: dict[str, callable], value: str):
@@ -672,6 +675,7 @@ def eval_macro(line: str):
 
 # Given a file of lines, returns a dict of all vars of type 'typeName', and the values are arrays
 # chars are the container for types value, () for macros, {} for structs, None for int arrays
+
 
 # splits data into array using chars, does not recursively do it, only the top level is split
 def pre_process_c(lines: list[str], typeName: str, delims: list[str]):

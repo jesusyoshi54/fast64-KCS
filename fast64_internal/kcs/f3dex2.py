@@ -5,6 +5,7 @@ import time
 
 # some utility stuff to help create the funcs
 
+
 # this doesn't work on multi line defines
 def define_to_dictionary(defines):
     lines = defines.split("\n")
