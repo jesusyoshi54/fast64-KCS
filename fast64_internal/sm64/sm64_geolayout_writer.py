@@ -1,4 +1,6 @@
 from __future__ import annotations
+from pathlib import Path
+import typing
 
 import bpy, mathutils, math, copy, os, shutil, re
 from bpy.utils import register_class, unregister_class
@@ -7,17 +9,18 @@ from io import BytesIO
 from ..operators import ObjectDataExporter
 from ..panels import SM64_Panel
 from .sm64_objects import InlineGeolayoutObjConfig, inlineGeoLayoutObjects
-from .sm64_geolayout_bone import getSwitchOptionBone, animatableBoneTypes
+from .sm64_geolayout_bone import getSwitchOptionBone
 from .sm64_camera import saveCameraSettingsToGeolayout
-from .sm64_f3d_writer import SM64Model, SM64GfxFormatter
+from .sm64_f3d_writer import SM64Model, SM64GfxFormatter, GfxOverride, OverrideHash
 from .sm64_texscroll import modifyTexScrollFiles, modifyTexScrollHeadersGroup
-from .sm64_level_parser import parseLevelAtPointer
+from .sm64_level_parser import parse_level_binary
 from .sm64_rom_tweaks import ExtendBank0x04
-from .sm64_utility import starSelectWarning
+from .sm64_utility import export_rom_checks, starSelectWarning, update_actor_includes, write_material_headers
 
 from ..utility import (
     PluginError,
     VertexWeightError,
+    z_up_to_y_up_matrix,
     setOrigin,
     raisePluginError,
     findStartBones,
@@ -26,10 +29,8 @@ from ..utility import (
     getExportDir,
     toAlnum,
     writeMaterialFiles,
-    writeIfNotFound,
     get64bitAlignedAddr,
     encodeSegmentedAddr,
-    writeMaterialHeaders,
     writeInsertableFile,
     bytesToHex,
     checkSM64EmptyUsesGeoLayout,
@@ -49,15 +50,11 @@ from ..utility import (
     getPathAndLevel,
     applyBasicTweaks,
     tempName,
-    checkExpanded,
     getAddressFromRAMAddress,
     prop_split,
-    customExportWarning,
-    decompFolderMessage,
-    makeWriteInfoBox,
-    writeBoxExportType,
-    enumExportHeaderType,
     geoNodeRotateOrder,
+    deselectAllObjects,
+    selectSingleObject,
 )
 
 from ..f3d.f3d_bleed import (
@@ -100,10 +97,10 @@ from ..f3d.f3d_gbi import (
     DLFormat,
     SPEndDisplayList,
     SPDisplayList,
-    FMaterial,
 )
 
 from .sm64_geolayout_classes import (
+    BaseDisplayListNode,
     DisplayListNode,
     TransformNode,
     StartNode,
@@ -117,25 +114,32 @@ from .sm64_geolayout_classes import (
     RotateNode,
     TranslateRotateNode,
     FunctionNode,
-    CustomNode,
     BillboardNode,
     ScaleNode,
     RenderRangeNode,
     ShadowNode,
     DisplayListWithOffsetNode,
-    CustomAnimatedNode,
     HeldObjectNode,
     Geolayout,
 )
 
-from .sm64_constants import (
-    insertableBinaryTypes,
-    bank0Segment,
-    level_pointers,
-    defaultExtendSegment4,
-    level_enums,
-    enumLevelNames,
-)
+from .sm64_constants import insertableBinaryTypes, bank0Segment, defaultExtendSegment4
+
+if typing.TYPE_CHECKING:
+    from .sm64_geolayout_bone import SM64_BoneProperties
+
+
+def get_custom_cmd_with_transform(node: "CustomNode", parentTransformNode: TransformNode, translate, rotate, scale):
+    types = {a["arg_type"] for a in node.data["args"]}
+    has_translation, has_rotation, has_scale = "TRANSLATION" in types, "ROTATION" in types, "SCALE" in types
+    if (not has_translation and not isZeroTranslation(translate)) or (not has_rotation and not isZeroRotation(rotate)):
+        field = 0 if not (has_translation or has_rotation) else (1 if has_rotation else 2)
+        parentTransformNode = addParentNode(
+            parentTransformNode, TranslateRotateNode(node.drawLayer, field, False, translate, rotate)
+        )
+    if not has_scale and not isZeroScaleChange(scale):
+        parentTransformNode = addParentNode(parentTransformNode, ScaleNode(node.drawLayer, scale[0], False))
+    return node, parentTransformNode, has_translation, has_rotation, has_scale
 
 
 def appendSecondaryGeolayout(geoDirPath, geoName1, geoName2, additionalNode=""):
@@ -294,12 +298,10 @@ def replaceDLReferenceInGeo(geoPath, pattern, replacement):
 
 def prepareGeolayoutExport(armatureObj, obj):
     # Make object and armature space the same.
-    setOrigin(armatureObj, obj)
+    setOrigin(obj, armatureObj.location)
 
     # Apply armature scale.
-    bpy.ops.object.select_all(action="DESELECT")
-    armatureObj.select_set(True)
-    bpy.context.view_layer.objects.active = armatureObj
+    selectSingleObject(armatureObj)
     bpy.ops.object.transform_apply(location=False, rotation=False, scale=True, properties=False)
 
 
@@ -336,41 +338,128 @@ def getCameraObj(camera):
     raise PluginError("The level camera " + camera.name + " is no longer in the scene.")
 
 
-def appendRevertToGeolayout(geolayoutGraph, fModel):
-    materialRevert = GfxList(
-        fModel.name + "_" + "material_revert_render_settings", GfxListTag.MaterialRevert, fModel.DLFormat
+DrawLayerDict = dict[int, list[TransformNode]]
+
+
+def append_revert_to_geolayout(graph: GeolayoutGraph, f_model: SM64Model):
+    material_revert = GfxList(
+        f_model.name + "_" + "material_revert_render_settings", GfxListTag.MaterialRevert, f_model.DLFormat
     )
-    revertMatAndEndDraw(materialRevert, [DPSetEnvColor(0xFF, 0xFF, 0xFF, 0xFF), DPSetAlphaCompare("G_AC_NONE")])
+    revertMatAndEndDraw(material_revert, [DPSetEnvColor(0xFF, 0xFF, 0xFF, 0xFF), DPSetAlphaCompare("G_AC_NONE")])
 
     # walk the geo layout graph to find the last used DL for each layer
-    last_gfx_list = dict()
-
-    def walk(node, last_gfx_list):
+    # each switch child will be considered a last used DL, unless subsequent
+    # DL is drawn outside switch root
+    def walk(node, draw_layer_dict: DrawLayerDict) -> DrawLayerDict:
         base_node = node.node
         if type(base_node) == JumpNode:
             if base_node.geolayout:
                 for node in base_node.geolayout.nodes:
-                    last_gfx_list = walk(node, last_gfx_list)
-            else:
-                last_materials = dict()
+                    draw_layer_dict = walk(node, draw_layer_dict.copy())
         fMesh = getattr(base_node, "fMesh", None)
         if fMesh:
-            cmd_list = fMesh.drawMatOverrides.get(base_node.override_hash, None) or fMesh.draw
-            last_gfx_list[base_node.drawLayer] = cmd_list
+            draw_layer_dict[base_node.drawLayer] = [node]
+
+        start_draw_layer_dict = draw_layer_dict.copy()
         for child in node.children:
-            last_gfx_list = walk(child, last_gfx_list)
-        return last_gfx_list
+            if type(base_node) == SwitchNode:
+                option_resets = walk(child, {})
+                for (
+                    draw_layer,
+                    nodes,
+                ) in option_resets.items():  # add draw layers that are not already in draw_layer_dict
+                    if draw_layer not in start_draw_layer_dict:
+                        if draw_layer not in draw_layer_dict:
+                            draw_layer_dict[draw_layer] = []
+                        draw_layer_dict[draw_layer].extend(nodes)
+                for draw_layer, nodes in start_draw_layer_dict.items():
+                    if draw_layer in option_resets:  # option overrides a previous draw layer
+                        nodes.clear()
+                        nodes.extend(option_resets[draw_layer])
+            else:
+                draw_layer_dict = walk(child, draw_layer_dict.copy())
+        return draw_layer_dict
 
-    for node in geolayoutGraph.startGeolayout.nodes:
-        last_gfx_list = walk(node, last_gfx_list)
+    draw_layer_dict: DrawLayerDict = {}
+    for node in graph.startGeolayout.nodes:
+        draw_layer_dict = walk(node, draw_layer_dict.copy())
 
-    # Revert settings in each draw layer
-    for gfx_list in last_gfx_list.values():
-        # remove SPEndDisplayList from gfx_list, materialRevert has its own SPEndDisplayList cmd
-        while SPEndDisplayList() in gfx_list.commands:
-            gfx_list.commands.remove(SPEndDisplayList())
+    def create_revert_node(draw_layer, node: DisplayListNode | None = None):
+        f_mesh = f_model.addMesh("final_revert", f_model.name, draw_layer, False, None, dedup=True)
+        f_mesh.draw = gfx_list = GfxList(f_mesh.name, GfxListTag.Draw, f_model.DLFormat)
+        gfx_list.commands.extend(material_revert.commands)
+        revert_node = DisplayListNode(draw_layer)
+        revert_node.DLmicrocode = gfx_list
+        revert_node.fMesh = f_mesh
+        if node is None:
+            graph.startGeolayout.nodes.append(TransformNode(revert_node))
+        else:
+            addParentNode(node, revert_node)
 
-        gfx_list.commands.extend(materialRevert.commands)
+    # Revert settings in each unique draw layer
+    for draw_layer, nodes in draw_layer_dict.items():
+        if len(nodes) == 0:
+            create_revert_node(draw_layer)
+        for transform_node in nodes:
+            node = transform_node.node
+            f_mesh: FMesh = node.fMesh
+            cmd_list: GfxList = node.DLmicrocode
+            if f_mesh.cullVertexList:
+                create_revert_node(draw_layer, transform_node)
+            else:
+                if node.override_hash:
+                    node.override_hash = (5, *node.override_hash)
+                elif hasattr(f_mesh, "override_layer") and f_mesh.override_layer:
+                    node.override_hash = (5, node.drawLayer)
+                else:
+                    node.override_hash = (6,)
+                override = f_model.draw_overrides.get(f_mesh, {}).get(node.override_hash)
+                if override is not None:
+                    node.DLmicrocode = override.gfx
+                    override.nodes.append(node)
+                    continue
+                else:
+                    node.DLmicrocode = cmd_list = copy.copy(cmd_list)
+                    if hasattr(f_mesh, "override_layer") and f_mesh.override_layer:
+                        cmd_list.name += f"_with_layer_{node.drawLayer}_revert"
+                    else:
+                        cmd_list.name += "_with_revert"
+                    cmd_list.commands = cmd_list.commands.copy()
+                    f_model.draw_overrides.setdefault(f_mesh, {})[node.override_hash] = GfxOverride(cmd_list, [node])
+                # remove SPEndDisplayList from gfx_list, material_revert has its own SPEndDisplayList cmd
+                while SPEndDisplayList() in cmd_list.commands:
+                    cmd_list.commands.remove(SPEndDisplayList())
+                cmd_list.commands.extend(material_revert.commands)
+
+
+def add_overrides_to_fmodel(f_model: SM64Model):
+    for f_mesh, draw_overrides in f_model.draw_overrides.items():
+        # each override dict might have a none which ends up unused, actually check the node
+        nodes = [node for override in draw_overrides.values() for node in override.nodes]
+        if (
+            len(nodes) > 0
+            and all(node.override_hash is not None for node in nodes)
+            and not any(node.dlRef is f_mesh.draw for node in nodes)
+        ):
+            override_hash, cmd_list, nodes = next(
+                (override_hash, cmd_list, nodes)
+                for override_hash, (cmd_list, nodes) in draw_overrides.items()
+                if any(node.override_hash == override_hash for node in nodes)
+            )
+            for node in nodes:
+                if node.override_hash == override_hash:
+                    node.DLmicrocode = cmd_list
+                    node.override_hash = None
+            f_mesh.draw = cmd_list
+            f_mesh.name = cmd_list.name
+            draw_overrides.pop(override_hash)
+
+        for override_hash, (cmd_list, nodes) in draw_overrides.items():
+            # remove no longer used overrides
+            if all(node.override_hash is None or node.override_hash != override_hash for node in nodes):
+                continue
+            if cmd_list not in f_mesh.draw_overrides:
+                f_mesh.draw_overrides.append(cmd_list)
 
 
 # Convert to Geolayout
@@ -379,7 +468,7 @@ def convertArmatureToGeolayout(armatureObj, obj, convertTransformMatrix, camera,
     fModel = SM64Model(
         name,
         DLFormat,
-        GfxMatWriteMethod.WriteDifferingAndRevert if not inline else GfxMatWriteMethod.WriteAll,
+        bpy.context.scene.fast64.sm64.gfx_write_method,
     )
 
     if len(armatureObj.children) == 0:
@@ -414,7 +503,8 @@ def convertArmatureToGeolayout(armatureObj, obj, convertTransformMatrix, camera,
             None,
             None,
             None,
-            i,
+            None,
+            meshGeolayout.nodes[i],
             [],
             name,
             meshGeolayout,
@@ -423,36 +513,16 @@ def convertArmatureToGeolayout(armatureObj, obj, convertTransformMatrix, camera,
             convertTextureData,
         )
 
-    def walk(node, fMeshes):
-        base_node = node.node
-        if type(base_node) == JumpNode:
-            if base_node.geolayout:
-                for node in base_node.geolayout.nodes:
-                    fMeshes = walk(node, fMeshes)
-        fMesh = getattr(base_node, "fMesh", None)
-        if fMesh:
-            if fMeshes.get(base_node.drawLayer, None):
-                fMeshes[base_node.drawLayer].append(fMesh)
-            else:
-                fMeshes[base_node.drawLayer] = [fMesh]
-        for child in node.children:
-            fMeshes = walk(child, fMeshes)
-        return fMeshes
 
-    fMeshes = dict()
-    for node in geolayoutGraph.startGeolayout.nodes:
-        fMeshes = walk(node, fMeshes)
+    children = meshGeolayout.nodes
+    meshGeolayout.nodes = []
+    for child in children:
+        child_copy = copy.copy(child)
+        child_copy.node = copy.copy(child_copy.node)
+        meshGeolayout.nodes.append(generate_overrides(fModel, child_copy, [], meshGeolayout, geolayoutGraph))
 
-    # Must be done after all geometry saved and skinned meshes parented
-    for material, specificMat, overrideType in materialOverrides:
-        for drawLayer, fMesh_list in fMeshes.items():
-            [
-                saveOverrideDraw(obj, fModel, material, specificMat, overrideType, fMesh, drawLayer, convertTextureData)
-                for fMesh in fMesh_list
-            ]
-
-    generateSwitchOptions(meshGeolayout.nodes[0], meshGeolayout, geolayoutGraph, name)
-    appendRevertToGeolayout(geolayoutGraph, fModel)
+    append_revert_to_geolayout(geolayoutGraph, fModel)
+    add_overrides_to_fmodel(fModel)
     geolayoutGraph.generateSortedList()
     if inline:
         bleed_gfx = GeoLayoutBleed()
@@ -460,16 +530,15 @@ def convertArmatureToGeolayout(armatureObj, obj, convertTransformMatrix, camera,
     return geolayoutGraph, fModel
 
 
-# Camera is unused here
 def convertObjectToGeolayout(
-    obj, convertTransformMatrix, camera, name, fModel: FModel, areaObj, DLFormat, convertTextureData
+    obj, convertTransformMatrix, is_actor: bool, name, fModel: FModel, areaObj, DLFormat, convertTextureData
 ):
     inline = bpy.context.scene.exportInlineF3D
     if fModel is None:
         fModel = SM64Model(
             name,
             DLFormat,
-            GfxMatWriteMethod.WriteDifferingAndRevert if not inline else GfxMatWriteMethod.WriteAll,
+            bpy.context.scene.fast64.sm64.gfx_write_method,
         )
 
     # convertTransformMatrix = convertTransformMatrix @ \
@@ -481,9 +550,11 @@ def convertObjectToGeolayout(
         # cameraObj = getCameraObj(camera)
         meshGeolayout = saveCameraSettingsToGeolayout(geolayoutGraph, areaObj, obj, name + "_geo")
         rootObj = areaObj
-        fModel.global_data.addAreaData(
-            areaObj.areaIndex, FAreaData(FFogData(areaObj.area_fog_position, areaObj.area_fog_color))
-        )
+        if areaObj.fast64.sm64.area.set_fog:
+            fog_data = FFogData(areaObj.area_fog_position, areaObj.area_fog_color)
+        else:
+            fog_data = None
+        fModel.global_data.addAreaData(areaObj.areaIndex, FAreaData(fog_data))
 
     else:
         geolayoutGraph = GeolayoutGraph(name + "_geo")
@@ -510,16 +581,17 @@ def convertObjectToGeolayout(
             True,
             convertTextureData,
         )
-        cleanupDuplicatedObjects(allObjs)
-        rootObj.select_set(True)
-        bpy.context.view_layer.objects.active = rootObj
+        if is_actor and not meshGeolayout.has_data():
+            raise PluginError("No gfx data to export, gfx export cancelled", PluginError.exc_warn)
     except Exception as e:
+        raise Exception(str(e))
+    finally:
         cleanupDuplicatedObjects(allObjs)
         rootObj.select_set(True)
         bpy.context.view_layer.objects.active = rootObj
-        raise Exception(str(e))
 
-    appendRevertToGeolayout(geolayoutGraph, fModel)
+    append_revert_to_geolayout(geolayoutGraph, fModel)
+    add_overrides_to_fmodel(fModel)
     geolayoutGraph.generateSortedList()
     if inline:
         bleed_gfx = GeoLayoutBleed()
@@ -550,7 +622,7 @@ def exportGeolayoutArmatureC(
     DLFormat,
 ):
     geolayoutGraph, fModel = convertArmatureToGeolayout(
-        armatureObj, obj, convertTransformMatrix, camera, dirName, DLFormat, not savePNG
+        armatureObj, obj, convertTransformMatrix, camera, toAlnum(dirName), DLFormat, not savePNG
     )
 
     return saveGeolayoutC(
@@ -577,7 +649,6 @@ def exportGeolayoutObjectC(
     texDir,
     savePNG,
     texSeparate,
-    camera,
     groupName,
     headerType,
     dirName,
@@ -587,7 +658,7 @@ def exportGeolayoutObjectC(
     DLFormat,
 ):
     geolayoutGraph, fModel = convertObjectToGeolayout(
-        obj, convertTransformMatrix, camera, dirName, None, None, DLFormat, not savePNG
+        obj, convertTransformMatrix, True, toAlnum(dirName), None, None, DLFormat, not savePNG
     )
 
     return saveGeolayoutC(
@@ -635,6 +706,8 @@ def saveGeolayoutC(
         scrollName = "actor_geo_" + dirName
     elif headerType == "Level":
         scrollName = levelName + "_level_geo_" + dirName
+    elif headerType == "Custom":
+        scrollName = "geo_" + dirName
 
     gfxFormatter = SM64GfxFormatter(ScrollMethod.Vertex)
     if not customExport and headerType == "Level":
@@ -665,38 +738,12 @@ def saveGeolayoutC(
     geoData = geolayoutGraph.to_c()
 
     if headerType == "Actor":
-        matCInclude = '#include "actors/' + dirName + '/material.inc.c"'
-        matHInclude = '#include "actors/' + dirName + '/material.inc.h"'
+        matCInclude = Path("actors", dirName, "material.inc.c")
+        matHInclude = Path("actors", dirName, "material.inc.h")
         headerInclude = '#include "actors/' + dirName + '/geo_header.h"'
-
-        if not customExport:
-            # Group name checking, before anything is exported to prevent invalid state on error.
-            if groupName == "" or groupName is None:
-                raise PluginError("Actor header type chosen but group name not provided.")
-
-            groupPathC = os.path.join(dirPath, groupName + ".c")
-            groupPathGeoC = os.path.join(dirPath, groupName + "_geo.c")
-            groupPathH = os.path.join(dirPath, groupName + ".h")
-
-            if not os.path.exists(groupPathC):
-                raise PluginError(
-                    groupPathC + ' not found.\n Most likely issue is that "' + groupName + '" is an invalid group name.'
-                )
-            elif not os.path.exists(groupPathGeoC):
-                raise PluginError(
-                    groupPathGeoC
-                    + ' not found.\n Most likely issue is that "'
-                    + groupName
-                    + '" is an invalid group name.'
-                )
-            elif not os.path.exists(groupPathH):
-                raise PluginError(
-                    groupPathH + ' not found.\n Most likely issue is that "' + groupName + '" is an invalid group name.'
-                )
-
     else:
-        matCInclude = '#include "levels/' + levelName + "/" + dirName + '/material.inc.c"'
-        matHInclude = '#include "levels/' + levelName + "/" + dirName + '/material.inc.h"'
+        matCInclude = Path("levels", levelName, dirName, "material.inc.c")
+        matHInclude = Path("levels", levelName, dirName, "material.inc.h")
         headerInclude = '#include "levels/' + levelName + "/" + dirName + '/geo_header.h"'
 
     modifyTexScrollFiles(exportDir, geoDirPath, scrollData)
@@ -742,6 +789,16 @@ def saveGeolayoutC(
     cDefFile.close()
 
     fileStatus = None
+    update_actor_includes(
+        headerType,
+        groupName,
+        Path(dirPath),
+        dirName,
+        levelName,
+        [Path("model.inc.c")],
+        [Path("geo_header.h")],
+        [Path("geo.inc.c")],
+    )
     if not customExport:
         if headerType == "Actor":
             if dirName == "star" and bpy.context.scene.replaceStarRefs:
@@ -793,31 +850,12 @@ def saveGeolayoutC(
 				appendSecondaryGeolayout(geoDirPath, 'bully', 'bully_boss', 'GEO_SCALE(0x00, 0x2000), GEO_NODE_OPEN(),')
 			"""
 
-            # Write to group files
-            groupPathC = os.path.join(dirPath, groupName + ".c")
-            groupPathGeoC = os.path.join(dirPath, groupName + "_geo.c")
-            groupPathH = os.path.join(dirPath, groupName + ".h")
-
-            writeIfNotFound(groupPathC, '\n#include "' + dirName + '/model.inc.c"', "")
-            writeIfNotFound(groupPathGeoC, '\n#include "' + dirName + '/geo.inc.c"', "")
-            writeIfNotFound(groupPathH, '\n#include "' + dirName + '/geo_header.h"', "\n#endif")
-
             texscrollIncludeC = '#include "actors/' + dirName + '/texscroll.inc.c"'
             texscrollIncludeH = '#include "actors/' + dirName + '/texscroll.inc.h"'
             texscrollGroup = groupName
             texscrollGroupInclude = '#include "actors/' + groupName + '.h"'
 
         elif headerType == "Level":
-            groupPathC = os.path.join(dirPath, "leveldata.c")
-            groupPathGeoC = os.path.join(dirPath, "geo.c")
-            groupPathH = os.path.join(dirPath, "header.h")
-
-            writeIfNotFound(groupPathC, '\n#include "levels/' + levelName + "/" + dirName + '/model.inc.c"', "")
-            writeIfNotFound(groupPathGeoC, '\n#include "levels/' + levelName + "/" + dirName + '/geo.inc.c"', "")
-            writeIfNotFound(
-                groupPathH, '\n#include "levels/' + levelName + "/" + dirName + '/geo_header.h"', "\n#endif"
-            )
-
             texscrollIncludeC = '#include "levels/' + levelName + "/" + dirName + '/texscroll.inc.c"'
             texscrollIncludeH = '#include "levels/' + levelName + "/" + dirName + '/texscroll.inc.h"'
             texscrollGroup = levelName
@@ -834,7 +872,7 @@ def saveGeolayoutC(
         )
 
         if DLFormat != DLFormat.Static:  # Change this
-            writeMaterialHeaders(exportDir, matCInclude, matHInclude)
+            write_material_headers(Path(exportDir), matCInclude, matHInclude)
 
     return staticData.header, fileStatus
 
@@ -848,9 +886,9 @@ def exportGeolayoutArmatureInsertableBinary(armatureObj, obj, convertTransformMa
     saveGeolayoutInsertableBinary(geolayoutGraph, fModel, filepath)
 
 
-def exportGeolayoutObjectInsertableBinary(obj, convertTransformMatrix, filepath, camera):
+def exportGeolayoutObjectInsertableBinary(obj, convertTransformMatrix, filepath):
     geolayoutGraph, fModel = convertObjectToGeolayout(
-        obj, convertTransformMatrix, camera, obj.name, None, None, DLFormat.Static, True
+        obj, convertTransformMatrix, True, obj.name, None, None, DLFormat.Static, True
     )
 
     saveGeolayoutInsertableBinary(geolayoutGraph, fModel, filepath)
@@ -898,10 +936,9 @@ def exportGeolayoutObjectBinaryBank0(
     modelID,
     textDumpFilePath,
     RAMAddr,
-    camera,
 ):
     geolayoutGraph, fModel = convertObjectToGeolayout(
-        obj, convertTransformMatrix, camera, obj.name, None, None, DLFormat.Static, True
+        obj, convertTransformMatrix, True, obj.name, None, None, DLFormat.Static, True
     )
 
     return saveGeolayoutBinaryBank0(
@@ -981,10 +1018,9 @@ def exportGeolayoutObjectBinary(
     levelCommandPos,
     modelID,
     textDumpFilePath,
-    camera,
 ):
     geolayoutGraph, fModel = convertObjectToGeolayout(
-        obj, convertTransformMatrix, camera, obj.name, None, None, DLFormat.Static, True
+        obj, convertTransformMatrix, True, obj.name, None, None, DLFormat.Static, True
     )
 
     return saveGeolayoutBinary(
@@ -1034,160 +1070,81 @@ def geoWriteTextDump(textDumpFilePath, geolayoutGraph, levelData):
         openfile.close()
 
 
-# Switch Handling Process
-# When convert armature to geolayout node hierarchy, mesh switch options
-# are converted to switch node children, but material/draw layer options
-# are converted to SwitchOverrideNodes. During this process, any material
-# override geometry will be generated as well.
-
-
-# Afterward, the node hierarchy is traversed again, and any SwitchOverride
-# nodes are converted to actual geolayout node hierarchies.
-def generateSwitchOptions(transform_node, geolayout, geolayoutGraph, prefix):
-    if isinstance(transform_node.node, JumpNode):
-        for node in transform_node.node.geolayout.nodes:
-            generateSwitchOptions(node, transform_node.node.geolayout, geolayoutGraph, prefix)
-
-    overrideNodes = []
-    if isinstance(transform_node.node, SwitchNode):
-        switchName = transform_node.node.name
-        prefix = f"{prefix}_{switchName}"
-
-        materialOverrideTexDimensions = None
-
-        for child_index, child_node in enumerate(transform_node.children):
-            # first child
-            if not isinstance(child_node.node, SwitchOverrideNode):
-                continue
-
-            prefix_name = f"{prefix}_opt{child_index}"
-            child_node_tex_dimensions = child_node.node.texDimensions
-            if (
-                child_node_tex_dimensions is not None
-                and materialOverrideTexDimensions is not None
-                and materialOverrideTexDimensions != tuple(child_node_tex_dimensions)
-            ):
-                raise PluginError(
-                    'In switch bone "'
-                    + switchName
-                    + '", some material '
-                    + "overrides \nhave textures with dimensions differing from the original material.\n"
-                    + "UV coordinates are in pixel units, so there will be UV errors in those overrides.\n "
-                    + "Make sure that all overrides have the same texture dimensions as the original material.\n"
-                    + "Note that materials with no textures default to dimensions of 32x32."
-                )
-
-            if child_node_tex_dimensions is not None:
-                materialOverrideTexDimensions = tuple(child_node_tex_dimensions)
-
-            # Switch option bones should have unique names across all armatures.
-            transform_node.children.remove(child_node)  # remove child node aka switch override node
-            option_geo_layout = geolayoutGraph.addGeolayout(
-                child_node, prefix_name
-            )  # add geo layout starting from child node
-            geolayoutGraph.addJumpNode(
-                transform_node, geolayout, option_geo_layout, child_index
-            )  # replace switch override with jump node to override GL
-
-            # for switch overrides, each one is a copy of the first child, which is the default option, so iterate the first childs
-            # hierarchy and create a copy of that and place it in the option_geo_layout
-            generateOverrideHierarchy(
-                None,
-                transform_node.children[0],
-                child_node.node.material,
-                child_node.node.specificMat,
-                child_node.node.overrideType,
-                child_node.node.drawLayer,
-                0,
-                option_geo_layout,
-                geolayoutGraph,
-                option_geo_layout.name,
-            )
-
-            # if this is a material override, add to the list
-            # if child_node.node.material is not None:
-            # overrideNodes.append(optionGeolayout.nodes[0])
-
-    for i, child_node in enumerate(transform_node.children):
-        if isinstance(transform_node.node, SwitchNode):
-            prefix_name = f"{prefix}_opt{i}"
-        else:
-            prefix_name = prefix
-
-        if child_node not in overrideNodes:
-            generateSwitchOptions(child_node, geolayout, geolayoutGraph, prefix_name)
-
-
-def generateOverrideHierarchy(
-    parent_node,
-    transform_node,
-    material,
-    specificMat,
-    overrideType,
-    drawLayer,
-    index,
-    geolayout,
-    geolayout_graph,
-    switchOptionName,
+def generate_overrides(
+    fModel: SM64Model,
+    transform_node: TransformNode,
+    switch_stack: list[SwitchOverrideNode],
+    geolayout: Geolayout,
+    graph: GeolayoutGraph,
+    name: str = "",
 ):
-    if isinstance(transform_node.node, SwitchOverrideNode) and material is not None:
-        return
-
-    # copy the node hierarchy, append transform_node to root if no parent
-    if parent_node:
-        copy_node = TransformNode(copy.copy(transform_node.node))
-        copy_node.parent = parent_node
-        parent_node.children.insert(index, copy_node)
-    else:
-        copy_node = TransformNode(copy.copy(transform_node.node))
-        geolayout.nodes.append(copy_node)
-
-    # if you have a jump node, create a full copy by parsing through that geo layout
-    if isinstance(transform_node.node, JumpNode):
-        jump_name = f"{switchOptionName}_jump_{transform_node.node.geolayout.name}"
-        jump_geo_layout = geolayout_graph.addGeolayout(transform_node, jump_name)
-        original_geo_layout = copy_node.node.geolayout
-        copy_node.node.geolayout = jump_geo_layout
-        geolayout_graph.addGeolayoutCall(geolayout, jump_geo_layout)
-
-        # iterate starting with the first nodes children
-        for index, node in enumerate(original_geo_layout.nodes):
-            print("jump geo", type(node.node))
-            generateOverrideHierarchy(
-                None,
-                node,
-                material,
-                specificMat,
-                overrideType,
-                drawLayer,
-                index,
-                jump_geo_layout,
-                geolayout_graph,
-                jump_name,
+    node = transform_node.node
+    children = transform_node.children
+    transform_node.children = []
+    if isinstance(node, JumpNode):
+        start_nodes, new_name = node.geolayout.nodes, name
+        if switch_stack:
+            new_name = f"{node.geolayout.name}{name}"
+            new_geolayout = graph.addGeolayout(transform_node, new_name)
+            node.geolayout = new_geolayout
+            graph.addGeolayoutCall(geolayout, new_geolayout)
+        else:
+            node.geolayout.nodes = []
+        for child in start_nodes:
+            child_copy = copy.copy(child)
+            child_copy.node = copy.copy(child_copy.node)
+            node.geolayout.nodes.append(
+                generate_overrides(fModel, child_copy, switch_stack.copy(), geolayout, graph, name)
             )
-
-    # replace the DL with the override DL
-    elif not isinstance(copy_node.node, SwitchOverrideNode) and copy_node.node.hasDL:
-        if material is not None:
-            copy_node.node.DLmicrocode = copy_node.node.fMesh.drawMatOverrides[(material, specificMat, overrideType)]
-            copy_node.node.override_hash = (material, specificMat, overrideType)
-        if drawLayer is not None:
-            copy_node.node.drawLayer = drawLayer
-
-    # recurse
-    for index, child in enumerate(transform_node.children):
-        generateOverrideHierarchy(
-            copy_node,
-            child,
-            material,
-            specificMat,
-            overrideType,
-            drawLayer,
-            index,
-            geolayout,
-            geolayout_graph,
-            switchOptionName,
-        )
+    elif node.hasDL or hasattr(node, "drawLayer"):
+        draw_overrides = fModel.draw_overrides.setdefault(node.fMesh, {})
+        for i, override_node in enumerate(switch_stack):
+            if node.hasDL:
+                save_override_draw(
+                    fModel,
+                    node.DLmicrocode,
+                    name,
+                    draw_overrides,
+                    node.override_hash,
+                    override_node.material,
+                    override_node.specificMat,
+                    override_node.drawLayer,
+                    override_node.overrideType,
+                    node.fMesh,
+                    node,
+                    node.drawLayer,
+                    True,
+                )
+            if override_node.drawLayer is not None and node.drawLayer != override_node.drawLayer:
+                node.drawLayer = override_node.drawLayer
+                if node.fMesh is not None:
+                    node.fMesh.override_layer = True
+        if node.hasDL:
+            nodes = draw_overrides.setdefault(node.override_hash, GfxOverride(node.DLmicrocode, [])).nodes
+            nodes.append(node)
+    for i, child in enumerate(children):
+        child_copy = copy.copy(child)
+        child_node_copy = child_copy.node = copy.copy(child_copy.node)
+        if isinstance(child_node_copy, SwitchOverrideNode):
+            child_copy.parent = None
+            assert i != 0, "Switch override must not be the first child of its parent"
+            override_switch_stack = [*switch_stack, child_node_copy]
+            option0 = copy.copy(children[0])
+            option0_copy = copy.copy(option0)
+            new_name = toAlnum(f"{name}_opt_{i}")
+            new_geolayout = graph.addGeolayout(transform_node, geolayout.name + new_name)
+            graph.addGeolayoutCall(geolayout, new_geolayout)
+            new_geolayout.nodes.append(
+                generate_overrides(fModel, option0_copy, override_switch_stack.copy(), new_geolayout, graph, new_name)
+            )
+            option_child = TransformNode(JumpNode(True, new_geolayout))
+            transform_node.children.append(option_child)
+            option_child.parent = transform_node
+        else:
+            generate_overrides(fModel, child_copy, switch_stack.copy(), geolayout, graph, name)
+            transform_node.children.append(child_copy)
+            child_copy.parent = transform_node
+    return transform_node
 
 
 def addParentNode(parentTransformNode: TransformNode, geoNode):
@@ -1205,7 +1162,7 @@ def duplicateNode(transformNode, parentNode, index):
 
 
 def partOfGeolayout(obj):
-    useGeoEmpty = obj.type == "EMPTY" and checkSM64EmptyUsesGeoLayout(obj.sm64_obj_type)
+    useGeoEmpty = obj.type == "EMPTY" and checkSM64EmptyUsesGeoLayout(obj)
 
     return obj.type == "MESH" or useGeoEmpty
 
@@ -1276,8 +1233,6 @@ def processPreInlineGeo(
         node = JumpNode(True, None, obj.geoReference)
     elif inlineGeoConfig.name == "Geo Displaylist":
         node = DisplayListNode(int(obj.draw_layer_static), obj.dlReference)
-    elif inlineGeoConfig.name == "Custom Geo Command":
-        node = CustomNode(obj.customGeoCommand, obj.customGeoCommandArgs)
     addParentNode(parentTransformNode, node)  # Allow this node to be translated/rotated
 
 
@@ -1299,7 +1254,25 @@ def processInlineGeoNode(
     elif inlineGeoConfig.name == "Geo Rotation Node":
         node = RotateNode(obj.draw_layer_static, obj.useDLReference, rotate, obj.dlReference)
     elif inlineGeoConfig.name == "Geo Scale":
-        node = ScaleNode(obj.draw_layer_static, scale, obj.useDLReference, obj.dlReference)
+        node = ScaleNode(obj.draw_layer_static, scale[0], obj.useDLReference, obj.dlReference)
+    elif inlineGeoConfig.name == "Custom":
+        local_matrix = (
+            mathutils.Matrix.Translation(translate)
+            @ rotate.to_matrix().to_4x4()
+            @ mathutils.Matrix.Diagonal(scale).to_4x4()
+        )
+        node = obj.fast64.sm64.custom.get_final_cmd(
+            obj,
+            bpy.context.scene.fast64.sm64.blender_to_sm64_scale,
+            z_up_to_y_up_matrix @ mathutils.Matrix(obj.get("original_mtx_world")) @ z_up_to_y_up_matrix.inverted(),
+            local_matrix,
+            obj.draw_layer_static,
+            obj.useDLReference,
+            obj.dlReference,
+        )
+        node, parentTransformNode, _, _, _ = get_custom_cmd_with_transform(
+            node, parentTransformNode, translate, rotate, scale
+        )
     else:
         raise PluginError(f"Ooops! Didnt implement inline geo exporting for {inlineGeoConfig.name}")
 
@@ -1318,13 +1291,13 @@ def processMesh(
     isRoot: bool,
     convertTextureData: bool,
 ):
-    # finalTransform = copy.deepcopy(transformMatrix)
+    # final_transform = copy.deepcopy(transformMatrix)
 
-    useGeoEmpty = obj.type == "EMPTY" and checkSM64EmptyUsesGeoLayout(obj.sm64_obj_type)
+    useGeoEmpty = obj.type == "EMPTY" and checkSM64EmptyUsesGeoLayout(obj)
 
     useSwitchNode = obj.type == "EMPTY" and obj.sm64_obj_type == "Switch"
 
-    useInlineGeo = obj.type == "EMPTY" and checkIsSM64InlineGeoLayout(obj.sm64_obj_type)
+    useInlineGeo = obj.type == "EMPTY" and checkIsSM64InlineGeoLayout(obj)
 
     addRooms = isRoot and obj.type == "EMPTY" and obj.sm64_obj_type == "Area Root" and obj.enableRoomSwitch
 
@@ -1334,7 +1307,7 @@ def processMesh(
     inlineGeoConfig: InlineGeolayoutObjConfig = inlineGeoLayoutObjects.get(obj.sm64_obj_type)
     processed_inline_geo = False
 
-    isPreInlineGeoLayout = checkIsSM64PreInlineGeoLayout(obj.sm64_obj_type)
+    isPreInlineGeoLayout = checkIsSM64PreInlineGeoLayout(obj)
     if useInlineGeo and isPreInlineGeoLayout:
         processed_inline_geo = True
         processPreInlineGeo(inlineGeoConfig, obj, parentTransformNode)
@@ -1349,7 +1322,7 @@ def processMesh(
         rotate = mathutils.Quaternion()
         scale = mathutils.Vector((1, 1, 1))
     elif obj.get("original_mtx"):  # object is instanced or a transformation
-        orig_mtx = mathutils.Matrix(obj["original_mtx"])
+        orig_mtx = mathutils.Matrix(obj.get("original_mtx"))
         translate, rotate, scale = orig_mtx.decompose()
         translate = translate_blender_to_n64(translate)
         rotate = rotate_quat_blender_to_n64(rotate)
@@ -1375,7 +1348,7 @@ def processMesh(
         alphabeticalChildren = getSwitchChildren(obj)
         for i in range(len(alphabeticalChildren)):
             childObj = alphabeticalChildren[i]
-            if i == 0:  # Outside room system
+            if i == 0 and addRooms:  # Outside room system
                 # TODO: Allow users to specify whether this should be rendered before or after rooms (currently, it is after)
                 processMesh(
                     fModel,
@@ -1413,7 +1386,7 @@ def processMesh(
     else:
         if useInlineGeo and not processed_inline_geo:
             node, parentTransformNode = processInlineGeoNode(
-                inlineGeoConfig, obj, parentTransformNode, translate, rotate, scale[0]
+                inlineGeoConfig, obj, parentTransformNode, translate, rotate, scale
             )
             processed_inline_geo = True
 
@@ -1510,21 +1483,32 @@ def processMesh(
 
             src_meshes = temp_obj.get("src_meshes", [])
 
+            def find_draw_by_name(name):
+                for fmesh in fModel.meshes.values():
+                    for fmesh_draw in [fmesh.draw] + fmesh.draw_overrides:
+                        if fmesh_draw.name == name:
+                            return fmesh_draw
+                return None
+
             if len(src_meshes):
                 fMeshes = {}
-                node.dlRef = src_meshes[0]["name"]
+                name = src_meshes[0]["dl_name"]
+                node.dlRef = find_draw_by_name(name)
                 node.drawLayer = src_meshes[0]["layer"]
                 processed_inline_geo = True
 
                 for src_mesh in src_meshes[1:]:
                     additionalNode = (
-                        DisplayListNode(src_mesh["layer"], src_mesh["name"])
+                        DisplayListNode(src_mesh["layer"], src_mesh["dl_name"])
                         if not isinstance(node, BillboardNode)
-                        else BillboardNode(src_mesh["layer"], True, [0, 0, 0], src_mesh["name"])
+                        else BillboardNode(src_mesh["layer"], True, [0, 0, 0], src_mesh["dl_name"])
                     )
                     additionalTransformNode = TransformNode(additionalNode)
                     transformNode.children.append(additionalTransformNode)
                     additionalTransformNode.parent = transformNode
+                    additionalTransformNode.revert_previous_mat = (
+                        additionalTransformNode.revert_after_mat
+                    ) = obj.bleed_independently
 
             else:
                 triConverterInfo = TriangleConverterInfo(
@@ -1535,9 +1519,8 @@ def processMesh(
                 )
                 if fMeshes:
                     temp_obj["src_meshes"] = [
-                        ({"name": fMesh.draw.name, "layer": drawLayer}) for drawLayer, fMesh in fMeshes.items()
+                        ({"dl_name": fMesh.draw.name, "layer": drawLayer}) for drawLayer, fMesh in fMeshes.items()
                     ]
-                    node.dlRef = temp_obj["src_meshes"][0]["name"]
                 else:
                     # TODO: Display warning to the user that there is an object that doesn't have polygons
                     print("Object", obj.original_name, "does not have any polygons.")
@@ -1553,11 +1536,11 @@ def processMesh(
                 node.hasDL = False
         else:
             firstNodeProcessed = False
+            node: BaseDisplayListNode
             for drawLayer, fMesh in fMeshes.items():
                 if not firstNodeProcessed:
                     node.DLmicrocode = fMesh.draw
                     node.fMesh = fMesh
-                    node.bleed_independently = obj.bleed_independently
                     node.drawLayer = drawLayer  # previous drawLayer assigments useless?
                     firstNodeProcessed = True
                 else:
@@ -1568,13 +1551,16 @@ def processMesh(
                     )
                     additionalNode.DLmicrocode = fMesh.draw
                     additionalNode.fMesh = fMesh
-                    additionalNode.bleed_independently = obj.bleed_independently
                     additionalTransformNode = TransformNode(additionalNode)
+                    additionalTransformNode.revert_previous_mat = (
+                        additionalTransformNode.revert_after_mat
+                    ) = obj.bleed_independently
                     transformNode.children.append(additionalTransformNode)
                     additionalTransformNode.parent = transformNode
 
         parentTransformNode.children.append(transformNode)
         transformNode.parent = parentTransformNode
+        transformNode.revert_previous_mat = transformNode.revert_after_mat = obj.bleed_independently
 
         alphabeticalChildren = sorted(obj.children, key=lambda childObj: childObj.original_name.lower())
         for childObj in alphabeticalChildren:
@@ -1607,6 +1593,7 @@ def processBone(
     transformMatrix,
     lastTranslateName,
     lastRotateName,
+    last_scale_name,
     lastDeformName,
     parentTransformNode: Union[int, TransformNode],
     materialOverrides,
@@ -1617,8 +1604,10 @@ def processBone(
     convertTextureData,
 ):
     bone = armatureObj.data.bones[boneName]
+    bone_props: "SM64_BoneProperties" = bone.fast64.sm64
+
     poseBone = armatureObj.pose.bones[boneName]
-    finalTransform = copy.deepcopy(transformMatrix)
+    final_transform = copy.deepcopy(transformMatrix)
     materialOverrides = copy.copy(materialOverrides)
 
     if bone.geo_cmd == "Ignore":
@@ -1640,10 +1629,19 @@ def processBone(
         rotateParent = None
         rotate = bone.matrix_local.decompose()[1]
 
+    # Get scale
+    if last_scale_name is not None:
+        scaleParent = armatureObj.data.bones[last_scale_name]
+        scale = (scaleParent.matrix_local.inverted() @ bone.matrix_local).decompose()[2]
+    else:
+        scaleParent = None
+        scale = bone.matrix_local.decompose()[2]
+
     translation = mathutils.Matrix.Translation(translate)
     rotation = rotate.to_matrix().to_4x4()
     zeroTranslation = isZeroTranslation(translate)
     zeroRotation = isZeroRotation(rotate)
+    zero_scale = isZeroScaleChange(scale)
 
     # true when this is the start of the geo layout
     # if there is no parent, then instead set the node to be the root of our geo layout
@@ -1654,36 +1652,21 @@ def processBone(
             parentTransformNode = None
 
     hasDL = True
-    if bone.geo_cmd in animatableBoneTypes:
-        if bone.geo_cmd == "CustomAnimated":
-            if not bone.fast64.sm64.custom_geo_cmd_macro:
-                raise PluginError(f'Bone "{boneName}" on armature "{armatureObj.name}" needs a geo command macro.')
-            node = CustomAnimatedNode(bone.fast64.sm64.custom_geo_cmd_macro, int(bone.draw_layer), translate, rotate)
+    if bone.geo_cmd == "DisplayListWithOffset":
+        if not zeroRotation:
+            node = DisplayListWithOffsetNode(int(bone.draw_layer), hasDL, mathutils.Vector((0, 0, 0)))
+
+            parentTransformNode = addParentNode(
+                parentTransformNode, TranslateRotateNode(1, 0, False, translate, rotate)
+            )
+
             lastTranslateName = boneName
             lastRotateName = boneName
-        else:  # DisplayListWithOffset
-            if not zeroRotation:
-                node = DisplayListWithOffsetNode(int(bone.draw_layer), hasDL, mathutils.Vector((0, 0, 0)))
+        else:
+            node = DisplayListWithOffsetNode(int(bone.draw_layer), hasDL, translate)
+            lastTranslateName = boneName
+        final_transform = transformMatrix @ translation
 
-                if parentTransformNode:
-                    parentTransformNode = addParentNode(
-                        parentTransformNode, TranslateRotateNode(1, 0, False, translate, rotate)
-                    )
-                else:
-                    geolayout.nodes.append(TranslateRotateNode(1, 0, False, translate, rotate))
-
-                lastTranslateName = boneName
-                lastRotateName = boneName
-            else:
-                node = DisplayListWithOffsetNode(int(bone.draw_layer), hasDL, translate)
-                lastTranslateName = boneName
-
-        finalTransform = transformMatrix @ translation
-
-    elif bone.geo_cmd == "CustomNonAnimated":
-        if bone.fast64.sm64.custom_geo_cmd_macro == "":
-            raise PluginError(f'Bone "{boneName}" on armature "{armatureObj.name}" needs a geo command macro.')
-        node = CustomNode(bone.fast64.sm64.custom_geo_cmd_macro, bone.fast64.sm64.custom_geo_cmd_args)
     elif bone.geo_cmd == "Function":
         if bone.geo_func == "":
             raise PluginError("Function bone " + boneName + " function value is empty.")
@@ -1711,32 +1694,32 @@ def processBone(
             node = TranslateRotateNode(drawLayer, fieldLayout, hasDL, translate, rotate)
 
             if node.fieldLayout == 0:
-                finalTransform = transformMatrix @ translation @ rotation
+                final_transform = transformMatrix @ translation @ rotation
                 lastTranslateName = boneName
                 lastRotateName = boneName
             elif node.fieldLayout == 1:
-                finalTransform = transformMatrix @ translation
+                final_transform = transformMatrix @ translation
                 lastTranslateName = boneName
             elif node.fieldLayout == 2:
-                finalTransform = transformMatrix @ rotation
+                final_transform = transformMatrix @ rotation
                 lastRotateName = boneName
             else:
                 yRot = rotate.to_euler().y
                 rotation = mathutils.Euler((0, yRot, 0)).to_matrix().to_4x4()
-                finalTransform = transformMatrix @ rotation
+                final_transform = transformMatrix @ rotation
                 lastRotateName = boneName
 
         elif bone.geo_cmd == "Translate":
             node = TranslateNode(int(bone.draw_layer), hasDL, translate)
-            finalTransform = transformMatrix @ translation
+            final_transform = transformMatrix @ translation
             lastTranslateName = boneName
         elif bone.geo_cmd == "Rotate":
             node = RotateNode(int(bone.draw_layer), hasDL, rotate)
-            finalTransform = transformMatrix @ rotation
+            final_transform = transformMatrix @ rotation
             lastRotateName = boneName
         elif bone.geo_cmd == "Billboard":
             node = BillboardNode(int(bone.draw_layer), hasDL, translate)
-            finalTransform = transformMatrix @ translation
+            final_transform = transformMatrix @ translation
             lastTranslateName = boneName
         elif bone.geo_cmd == "DisplayList":
             node = DisplayListNode(int(bone.draw_layer))
@@ -1753,9 +1736,24 @@ def processBone(
             node = ShadowNode(shadowType, shadowSolidity, shadowScale)
         elif bone.geo_cmd == "Scale":
             node = ScaleNode(int(bone.draw_layer), bone.geo_scale, hasDL)
-            finalTransform = transformMatrix @ mathutils.Matrix.Scale(node.scaleValue, 4)
+            final_transform = transformMatrix @ mathutils.Matrix.Scale(node.scaleValue, 4)
         elif bone.geo_cmd == "StartRenderArea":
             node = StartRenderAreaNode(bone.culling_radius)
+        elif bone.geo_cmd == "Custom":
+            local_matrix = mathutils.Matrix.LocRotScale(translate, rotate, scale)
+            world_matrix = z_up_to_y_up_matrix @ bone.matrix_local @ z_up_to_y_up_matrix.inverted()
+            node = bone_props.custom.get_final_cmd(
+                bone, bpy.context.scene.fast64.sm64.blender_to_sm64_scale, world_matrix, local_matrix, None, hasDL
+            )
+            node, parentTransformNode, has_translation, has_rotation, has_scale = get_custom_cmd_with_transform(
+                node, parentTransformNode, translate, rotate, scale
+            )
+            if has_translation:
+                lastTranslateName = boneName
+            elif has_rotation:
+                lastRotateName = boneName
+            elif has_scale:
+                last_scale_name = boneName
         else:
             raise PluginError("Invalid geometry command: " + bone.geo_cmd)
 
@@ -1767,7 +1765,8 @@ def processBone(
             obj,
             armatureObj.data,
             fModel.f3d,
-            mathutils.Matrix.Scale(bpy.context.scene.blenderToSM64Scale, 4) @ bone.matrix_local.inverted(),
+            mathutils.Matrix.Scale(bpy.context.scene.fast64.sm64.blender_to_sm64_scale, 4)
+            @ bone.matrix_local.inverted(),
             infoDict,
         )
         fMeshes, fSkinnedMeshes, usedDrawLayers = saveModelGivenVertexGroup(
@@ -1857,12 +1856,18 @@ def processBone(
         else:
             geolayout.nodes.append(transformNode)
 
+    new_node: TransformNode
+    for new_node in additionalNodes + [transformNode]:
+        new_node.revert_previous_mat = (
+            bone_props.revert_before_func
+            if bone.geo_cmd in {"Function", "HeldObject"}
+            else bone_props.revert_previous_mat
+        )
+        if isinstance(new_node.node, BaseDisplayListNode):
+            new_node.revert_after_mat = bone_props.revert_after_mat
+
     if not isinstance(transformNode.node, SwitchNode):
         if len(bone.children) > 0:
-            if bone.geo_cmd == "Function":
-                raise PluginError(
-                    "Function bones cannot have children. They instead affect the next sibling bone in alphabetical order."
-                )
 
             # Handle child nodes
             # nonDeformTransformData should be modified to be sent to children,
@@ -1875,9 +1880,10 @@ def processBone(
                     name,
                     obj,
                     armatureObj,
-                    finalTransform,
+                    final_transform,
                     lastTranslateName,
                     lastRotateName,
+                    last_scale_name,
                     lastDeformName,
                     transformNode,
                     materialOverrides,
@@ -1888,7 +1894,6 @@ def processBone(
                     convertTextureData,
                 )
 
-    # see generateSwitchOptions() for explanation.
     else:
         if len(bone.children) > 0:
             nextStartNode = transformNode
@@ -1900,9 +1905,10 @@ def processBone(
                     name,
                     obj,
                     armatureObj,
-                    finalTransform,
+                    final_transform,
                     lastTranslateName,
                     lastRotateName,
+                    last_scale_name,
                     lastDeformName,
                     nextStartNode,
                     materialOverrides,
@@ -1935,8 +1941,8 @@ def processBone(
                         + str(switchIndex)
                         + ", the object provided is not an armature."
                     )
-                elif optionArmature in geolayoutGraph.secondaryGeolayouts:
-                    optionGeolayout = geolayoutGraph.secondaryGeolayouts[optionArmature]
+                elif optionArmature in geolayoutGraph.secondary_geolayouts_dict:
+                    optionGeolayout = geolayoutGraph.secondary_geolayouts_dict[optionArmature]
                     geolayoutGraph.addJumpNode(transformNode, geolayout, optionGeolayout)
                     continue
 
@@ -1985,7 +1991,8 @@ def processBone(
                         name,
                         optionObj,
                         optionArmature,
-                        finalTransform,
+                        final_transform,
+                        optionBone.name,
                         optionBone.name,
                         optionBone.name,
                         optionBone.name,
@@ -2010,7 +2017,7 @@ def processBone(
                         specificMat = tuple([matPtr.material for matPtr in switchOption.specificIgnoreArray])
                 else:
                     material = None
-                    specificMat = None
+                    specificMat = tuple()
                     drawLayer = int(switchOption.drawLayer)
 
                 texDimensions = getTexDimensions(material) if material is not None else None
@@ -2055,8 +2062,11 @@ def processSwitchBoneMatOverrides(materialOverrides, switchBone):
                             + " has a material ignore field that is None."
                         )
                 specificMat = tuple([matPtr.material for matPtr in switchOption.specificIgnoreArray])
-
-            materialOverrides.append((switchOption.materialOverride, specificMat, switchOption.materialOverrideType))
+            materialOverrides.append(
+                (switchOption.materialOverride, specificMat, None, switchOption.materialOverrideType)
+            )
+        elif switchOption.switchType == "Draw Layer":
+            materialOverrides.append((None, (), int(switchOption.drawLayer), "All"))
 
 
 def getGroupIndex(vert, armatureObj, obj):
@@ -2144,10 +2154,15 @@ def addSkinnedMeshNode(armatureObj, boneName, skinnedMesh, transformNode, parent
 
     # Get skinned node
     bone = armatureObj.data.bones[boneName]
+    bone_props: "SM64_BoneProperties" = bone.fast64.sm64
     skinnedNode = DisplayListNode(drawLayer)
     skinnedNode.fMesh = skinnedMesh
     skinnedNode.DLmicrocode = skinnedMesh.draw
     skinnedTransformNode = TransformNode(skinnedNode)
+    skinnedTransformNode.revert_previous_mat, skinnedTransformNode.revert_after_mat = (
+        bone_props.revert_previous_mat,
+        bone_props.revert_after_mat,
+    )
 
     # Ascend heirarchy until reaching first node before a deform parent.
     # We duplicate the hierarchy along the way to possibly use later.
@@ -2311,7 +2326,7 @@ def saveModelGivenVertexGroup(
         print("No vert indices in " + vertexGroup)
         return None, None, None
 
-    transformMatrix = mathutils.Matrix.Scale(bpy.context.scene.blenderToSM64Scale, 4)
+    transformMatrix = mathutils.Matrix.Scale(bpy.context.scene.fast64.sm64.blender_to_sm64_scale, 4)
     if parentGroup is None:
         parentMatrix = transformMatrix
     else:
@@ -2432,7 +2447,7 @@ def saveModelGivenVertexGroup(
             fMesh = fModel.addMesh(vertexGroup, namePrefix, drawLayer, False, None)
             fMeshes[drawLayer] = fMesh
 
-        for material_index, bFaces in materialFaces.items():
+        for material_index, bFaces in sorted(materialFaces.items()):
             material = obj.material_slots[material_index].material
             checkForF3dMaterialInFaces(obj, material)
             fMaterial, texDimensions = saveOrGetF3DMaterial(material, fModel, obj, drawLayer, convertTextureData)
@@ -2473,82 +2488,134 @@ def saveModelGivenVertexGroup(
             ]
         )
 
-    # Must be done after all geometry saved
-    for material, specificMat, overrideType in materialOverrides:
-        for drawLayer, fMesh in fMeshes.items():
-            saveOverrideDraw(obj, fModel, material, specificMat, overrideType, fMesh, drawLayer, convertTextureData)
-        for drawLayer, fMesh in fSkinnedMeshes.items():
-            saveOverrideDraw(obj, fModel, material, specificMat, overrideType, fMesh, drawLayer, convertTextureData)
-
     return fMeshes, fSkinnedMeshes, usedDrawLayers
 
 
-def saveOverrideDraw(
-    obj: bpy.types.Object,
-    fModel: FModel,
-    material: bpy.types.Material,
-    specificMat: tuple[bpy.types.Material],
-    overrideType: str,
+def save_override_draw(
+    f_model: SM64Model,
+    draw: GfxList,
+    prefix: str,
+    draw_overrides: dict[OverrideHash, GfxOverride],
+    existing_hash: OverrideHash,
+    override_mat: bpy.types.Material | None,
+    specific_mats: tuple[bpy.types.Material] | None,
+    override_layer: int | None,
+    override_type: str,
     fMesh: FMesh,
-    drawLayer: int,
-    convertTextureData: bool,
+    node: DisplayListNode,
+    draw_layer: int,
+    convert_texture_data: bool,
 ):
-    fOverrideMat, texDimensions = saveOrGetF3DMaterial(material, fModel, obj, drawLayer, convertTextureData)
-    overrideIndex = str(len(fMesh.drawMatOverrides))
-    if (material, specificMat, overrideType) in fMesh.drawMatOverrides:
-        overrideIndex = fMesh.drawMatOverrides[(material, specificMat, overrideType)].name[-1]
-    meshMatOverride = GfxList(
-        fMesh.name + "_mat_override_" + toAlnum(material.name) + "_" + overrideIndex, GfxListTag.Draw, fModel.DLFormat
-    )
-    meshMatOverride.commands = [copy.copy(cmd) for cmd in fMesh.draw.commands]
-    fMesh.drawMatOverrides[(material, specificMat, overrideType)] = meshMatOverride
+    specific_mats = specific_mats or tuple()
+    f_override_mat = override_tex_dimensions = None
+    new_layer = draw_layer if override_layer is None else override_layer
+    material_hash = override_mat, new_layer, convert_texture_data
+    g_tex_gen = False
+
+    if override_mat is not None:
+        f_override_mat, override_tex_dimensions = saveOrGetF3DMaterial(
+            override_mat, f_model, None, new_layer, convert_texture_data
+        )
+        g_tex_gen = override_mat.f3d_mat.rdp_settings.g_tex_gen
+
+    name = f"{fMesh.name}{prefix}"
+    new_name = name
+    override_index = -1
+    while new_name in [x.gfx.name for x in draw_overrides.values()]:
+        override_index += 1
+        new_name = f"{name}_{override_index}"
+    name = new_name
+
+    new_dl_override = GfxList(name, GfxListTag.Draw, f_model.DLFormat)
+    new_dl_override.commands = [copy.copy(cmd) for cmd in draw.commands]
+    save_mesh_override = False
     prev_material = None
     last_replaced = None
     command_index = 0
 
-    while command_index < len(meshMatOverride.commands):
-        command = meshMatOverride.commands[command_index]
+    new_hash = [] if existing_hash is None else [*existing_hash]
+    while command_index < len(new_dl_override.commands):
+        command = new_dl_override.commands[command_index]
         if not isinstance(command, SPDisplayList):
             command_index += 1
             continue
         # get the material referenced, and then check if it should be overriden
         # a material override will either have a list of mats it overrides, or a mask of mats it doesn't based on type
-        bpy_material, fmaterial = find_material_from_jump_cmd(fModel.getAllMaterials().items(), command)
-        shouldModify = (overrideType == "Specific" and bpy_material in specificMat) or (
-            overrideType == "All" and bpy_material not in specificMat
+        bpy_material, fmaterial = find_material_from_jump_cmd(f_model.getAllMaterials().items(), command)
+        should_modify = override_mat is not None and (
+            (override_type == "Specific" and bpy_material in specific_mats)
+            or (override_type == "All" and bpy_material not in specific_mats)
         )
+
+        if should_modify and bpy_material is not None and override_tex_dimensions is not None and not g_tex_gen:
+            _, tex_dimensions = saveOrGetF3DMaterial(bpy_material, f_model, None, new_layer, convert_texture_data)
+            if tex_dimensions != override_tex_dimensions:
+                raise PluginError(
+                    f'Material "{bpy_material.name}" has a texture with dimensions of {tex_dimensions}\n'
+                    f'but is being overriden by material "{override_mat.name}" with dimensions of {override_tex_dimensions}.\n'
+                    + "UV coordinates are in pixel units, so there will be UV errors in those overrides.\n "
+                    + "Make sure that all overrides have the same texture dimensions as the original material.\n"
+                    + "Note that materials with no textures default to dimensions of 32x32."
+                )
+
+        new_mat: FMaterial = f_override_mat if should_modify else None
+        cur_bpy_material = override_mat if should_modify else bpy_material
+        if cur_bpy_material is not None and override_layer is not None:
+            material_hash = (cur_bpy_material, new_layer, convert_texture_data)
+            # generate a new material for the specific layer if rendermode is set
+            if material_hash not in f_model.layer_adapted_fmats:
+                f_model.layer_adapted_fmats[material_hash] = None
+                rdp = cur_bpy_material.f3d_mat.rdp_settings
+                preset = (rdp.rendermode_preset_cycle_1, rdp.rendermode_preset_cycle_2)
+                cur_preset = f_model.getRenderMode(new_layer)
+                if rdp.set_rendermode and (rdp.rendermode_advanced_enabled or preset != cur_preset):
+                    new_mat: FMaterial = saveOrGetF3DMaterial(
+                        cur_bpy_material, f_model, None, new_layer, convert_texture_data
+                    )[0]
+                    if override_mat is None:
+                        new_mat.material = copy.copy(new_mat.material)  # so we can change the tag
+                        new_mat.material.tag |= GfxListTag.NoExport
+                    f_model.layer_adapted_fmats[material_hash] = new_mat
+            new_mat = new_mat or f_model.layer_adapted_fmats.get(material_hash)
 
         # replace the material load if necessary
         # if we replaced the previous load with the same override, then remove the cmd to optimize DL
         if command.displayList.tag & GfxListTag.Material:
             curMaterial = fmaterial
-            if shouldModify:
+            # if layer ever changes the main material use new_mat here
+            if should_modify:
+                save_mesh_override = True
+                new_hash.append((0, f_override_mat))
                 last_replaced = fmaterial
-                curMaterial = fOverrideMat
-                command.displayList = fOverrideMat.material
+                curMaterial = f_override_mat
+                command.displayList = f_override_mat.material
             # remove cmd if it is a repeat load
-            if prev_material == curMaterial:
-                meshMatOverride.commands.pop(command_index)
+            if prev_material is not None and prev_material == curMaterial:
+                save_mesh_override = True
+                new_hash.append((1, curMaterial))
+                new_dl_override.commands.pop(command_index)
                 command_index -= 1
                 # if we added a revert for our material redundant load, remove that as well
                 prevIndex = command_index - 1
-                prev_command = meshMatOverride.commands[prevIndex]
+                prev_command = new_dl_override.commands[prevIndex]
                 if (
                     prevIndex > 0
                     and isinstance(prev_command, SPDisplayList)
                     and prev_command.displayList == curMaterial.revert
                 ):
-                    meshMatOverride.commands.pop(prevIndex)
+                    new_dl_override.commands.pop(prevIndex)
                     command_index -= 1
             # update the last loaded material
             prev_material = curMaterial
 
         # replace the revert if the override has a revert, otherwise remove the command
-        if command.displayList.tag & GfxListTag.MaterialRevert and shouldModify:
-            if fOverrideMat.revert is not None:
-                command.displayList = fOverrideMat.revert
+        if command.displayList.tag & GfxListTag.MaterialRevert and new_mat is not None:
+            new_hash.append((2, new_mat))
+            save_mesh_override = True
+            if new_mat.revert is not None:
+                command.displayList = new_mat.revert
             else:
-                meshMatOverride.commands.pop(command_index)
+                new_dl_override.commands.pop(command_index)
                 command_index -= 1
 
         if not command.displayList.tag & GfxListTag.Geometry:
@@ -2556,13 +2623,15 @@ def saveOverrideDraw(
             continue
         # If the previous command was a revert we added, remove it. All reverts must be followed by a load
         prev_index = command_index - 1
-        prev_command = meshMatOverride.commands[prev_index]
+        prev_command = new_dl_override.commands[prev_index]
         if (
             prev_index > 0
             and isinstance(prev_command, SPDisplayList)
-            and prev_command.displayList == fOverrideMat.revert
+            and (new_mat is not None and prev_command.displayList == new_mat.revert)
         ):
-            meshMatOverride.commands.pop(prev_index)
+            new_hash.append((3, new_mat))
+            save_mesh_override = True
+            new_dl_override.commands.pop(prev_index)
             command_index -= 1
         # If the override material has a revert and the original material didn't, insert a revert after this command.
         # This is needed to ensure that override materials that need a revert get them.
@@ -2570,19 +2639,29 @@ def saveOverrideDraw(
         if (
             last_replaced
             and last_replaced.revert is None
-            and fOverrideMat.revert is not None
-            and prev_material == fOverrideMat
+            and new_mat is not None
+            and new_mat.revert is not None
+            and prev_material == new_mat
         ):
-            next_command = meshMatOverride.commands[command_index + 1]
+            next_command = new_dl_override.commands[command_index + 1]
             if (
                 isinstance(next_command, SPDisplayList)
                 and next_command.displayList.tag & GfxListTag.Material
                 and next_command.displayList != prev_material.material
             ) or (isinstance(next_command, SPEndDisplayList)):
-                meshMatOverride.commands.insert(command_index + 1, SPDisplayList(fOverrideMat.revert))
+                new_hash.append((4, new_mat))
+                save_mesh_override = True
+                new_dl_override.commands.insert(command_index + 1, SPDisplayList(new_mat.revert))
                 command_index += 1
         # iterate to the next cmd
         command_index += 1
+
+    new_hash = tuple(new_hash)
+    if save_mesh_override:
+        override = draw_overrides.setdefault(new_hash, GfxOverride(new_dl_override, []))
+        node.DLmicrocode = override.gfx
+        node.override_hash = new_hash
+        override.nodes.append(node)
 
 
 def findVertIndexInBuffer(loop, buffer, loopDict):
@@ -2615,7 +2694,7 @@ def splitSkinnedFacesIntoTwoGroups(skinnedFaces, fModel, obj, uv_data, drawLayer
     # For selecting on error
     notInGroupBlenderVerts = []
     loopDict = {}
-    for material_index, skinnedFaceArray in skinnedFaces.items():
+    for material_index, skinnedFaceArray in sorted(skinnedFaces.items()):
         # These MUST be arrays (not dicts) as order is important
         inGroupVerts = []
         inGroupVertArray.append([material_index, inGroupVerts])
@@ -2695,13 +2774,13 @@ def saveSkinnedMeshByMaterial(
     lastMaterialName = None
 
     # Load parent group vertices
-    fSkinnedMesh = FMesh(skinnedMeshName, fModel.DLFormat)
+    fSkinnedMesh = FMesh(skinnedMeshName, fModel.DLFormat, drawLayer=drawLayer)
 
     # Load verts into buffer by material.
     # It seems like material setup must be done BEFORE triangles are drawn.
     # Because of this we cannot share verts between materials (?)
     curIndex = 0
-    for material_index, vertData in notInGroupVertArray:
+    for material_index, vertData in sorted(notInGroupVertArray, key=lambda x: x[0]):
         material = obj.material_slots[material_index].material
         checkForF3dMaterialInFaces(obj, material)
         f3dMat = material.f3d_mat if material.mat_ver > 3 else material
@@ -2710,7 +2789,7 @@ def saveSkinnedMeshByMaterial(
         else:
             drawLayerKey = None
 
-        materialKey = (material, drawLayerKey, fModel.global_data.getCurrentAreaKey(material))
+        materialKey = (material, drawLayerKey, fModel.global_data.getCurrentAreaKey(f3dMat))
         fMaterial, texDimensions = fModel.getMaterialAndHandleShared(materialKey)
         isPointSampled = isTexturePointSampled(material)
 
@@ -2739,12 +2818,12 @@ def saveSkinnedMeshByMaterial(
     # End skinned mesh vertices.
     fSkinnedMesh.draw.commands.append(SPEndDisplayList())
 
-    fMesh = FMesh(meshName, fModel.DLFormat)
+    fMesh = FMesh(meshName, fModel.DLFormat, drawLayer=drawLayer)
 
     # Load current group vertices, then draw commands by material
     existingVertData, matRegionDict = convertVertDictToArray(notInGroupVertArray)
 
-    for material_index, skinnedFaceArray in skinnedFaces.items():
+    for material_index, skinnedFaceArray in sorted(skinnedFaces.items()):
         material = obj.material_slots[material_index].material
         faces = [skinnedFace.bFace for skinnedFace in skinnedFaceArray]
         fMaterial, texDimensions = saveOrGetF3DMaterial(material, fModel, obj, drawLayer, convertTextureData)
@@ -2805,31 +2884,28 @@ class SM64_ExportGeolayoutObject(ObjectDataExporter):
     bl_label = "Export Object Geolayout"
     bl_options = {"REGISTER", "UNDO", "PRESET"}
 
+    export_obj: bpy.props.StringProperty()
+
     # Called on demand (i.e. button press, menu item)
     # Can also be called from operator search menu (Spacebar)
     def execute(self, context):
         romfileOutput = None
         tempROM = None
+        props = context.scene.fast64.sm64.combined_export
         try:
             obj = None
             if context.mode != "OBJECT":
                 raise PluginError("Operator can only be used in object mode.")
-            if len(context.selected_objects) == 0:
-                raise PluginError("Object not selected.")
-            obj = context.active_object
+            obj = bpy.data.objects.get(self.export_obj, None) or context.active_object
+            self.export_obj = ""
             if obj.type != "MESH" and not (
                 obj.type == "EMPTY" and (obj.sm64_obj_type == "None" or obj.sm64_obj_type == "Switch")
             ):
                 raise PluginError('Selected object must be a mesh or an empty with the "None" or "Switch" type.')
-            # if context.scene.saveCameraSettings and \
-            # 	context.scene.levelCamera is None:
-            # 	raise PluginError("Cannot save camera settings with no camera provided.")
-            # levelCamera = context.scene.levelCamera if \
-            # 	context.scene.saveCameraSettings else None
 
-            finalTransform = mathutils.Matrix.Identity(4)
-            scaleValue = bpy.context.scene.blenderToSM64Scale
-            finalTransform = mathutils.Matrix.Diagonal(mathutils.Vector((scaleValue, scaleValue, scaleValue))).to_4x4()
+            final_transform = mathutils.Matrix.Identity(4)
+            scaleValue = context.scene.fast64.sm64.blender_to_sm64_scale
+            final_transform = mathutils.Matrix.Diagonal(mathutils.Vector((scaleValue, scaleValue, scaleValue))).to_4x4()
         except Exception as e:
             raisePluginError(self, e)
             return {"CANCELLED"}
@@ -2839,55 +2915,52 @@ class SM64_ExportGeolayoutObject(ObjectDataExporter):
 
             # Rotate all armatures 90 degrees
             applyRotation([obj], math.radians(90), "X")
+            save_textures = bpy.context.scene.saveTextures
 
-            saveTextures = bpy.context.scene.saveTextures
-
-            if context.scene.fast64.sm64.exportType == "C":
-                exportPath, levelName = getPathAndLevel(
-                    context.scene.geoCustomExport,
-                    context.scene.geoExportPath,
-                    context.scene.geoLevelName,
-                    context.scene.geoLevelOption,
+            if context.scene.fast64.sm64.export_type == "C":
+                export_path, level_name = getPathAndLevel(
+                    props.is_actor_custom_export,
+                    props.actor_custom_path,
+                    props.export_level_name,
+                    props.level_name,
                 )
-                if not context.scene.geoCustomExport:
-                    applyBasicTweaks(exportPath)
+                if not props.is_actor_custom_export:
+                    applyBasicTweaks(export_path)
                 exportGeolayoutObjectC(
                     obj,
-                    finalTransform,
-                    exportPath,
-                    bpy.context.scene.geoTexDir,
-                    saveTextures,
-                    saveTextures and bpy.context.scene.geoSeparateTextureDef,
-                    None,
-                    bpy.context.scene.geoGroupName,
-                    context.scene.geoExportHeaderType,
-                    context.scene.geoName,
-                    context.scene.geoStructName,
-                    levelName,
-                    context.scene.geoCustomExport,
+                    final_transform,
+                    export_path,
+                    props.custom_include_directory,
+                    save_textures,
+                    save_textures and bpy.context.scene.geoSeparateTextureDef,
+                    props.actor_group_name,
+                    props.export_header_type,
+                    props.obj_name_gfx,
+                    props.geo_name,
+                    level_name,
+                    props.is_actor_custom_export,
                     DLFormat.Static,
                 )
                 self.report({"INFO"}, "Success!")
-            elif context.scene.fast64.sm64.exportType == "Insertable Binary":
+            elif context.scene.fast64.sm64.export_type == "Insertable Binary":
                 exportGeolayoutObjectInsertableBinary(
                     obj,
-                    finalTransform,
+                    final_transform,
                     bpy.path.abspath(bpy.context.scene.geoInsertableBinaryPath),
-                    None,
                 )
                 self.report({"INFO"}, "Success! Data at " + context.scene.geoInsertableBinaryPath)
             else:
-                tempROM = tempName(context.scene.outputRom)
-                checkExpanded(bpy.path.abspath(context.scene.exportRom))
-                romfileExport = open(bpy.path.abspath(context.scene.exportRom), "rb")
-                shutil.copy(bpy.path.abspath(context.scene.exportRom), bpy.path.abspath(tempROM))
+                tempROM = tempName(context.scene.fast64.sm64.output_rom)
+                export_rom_checks(bpy.path.abspath(context.scene.fast64.sm64.export_rom))
+                romfileExport = open(bpy.path.abspath(context.scene.fast64.sm64.export_rom), "rb")
+                shutil.copy(bpy.path.abspath(context.scene.fast64.sm64.export_rom), bpy.path.abspath(tempROM))
                 romfileExport.close()
                 romfileOutput = open(bpy.path.abspath(tempROM), "rb+")
 
-                levelParsed = parseLevelAtPointer(romfileOutput, level_pointers[context.scene.levelGeoExport])
+                levelParsed = parse_level_binary(romfileOutput, props.level_name)
                 segmentData = levelParsed.segmentData
 
-                if context.scene.extendBank4:
+                if context.scene.fast64.sm64.extend_bank_4:
                     ExtendBank0x04(romfileOutput, segmentData, defaultExtendSegment4)
 
                 exportRange = [int(context.scene.geoExportStart, 16), int(context.scene.geoExportEnd, 16)]
@@ -2904,32 +2977,28 @@ class SM64_ExportGeolayoutObject(ObjectDataExporter):
                         romfileOutput,
                         obj,
                         exportRange,
-                        finalTransform,
+                        final_transform,
                         *modelLoadInfo,
                         textDumpFilePath,
                         getAddressFromRAMAddress(int(context.scene.geoRAMAddr, 16)),
-                        None,
                     )
                 else:
                     addrRange, segPointer = exportGeolayoutObjectBinary(
                         romfileOutput,
                         obj,
                         exportRange,
-                        finalTransform,
+                        final_transform,
                         segmentData,
                         *modelLoadInfo,
                         textDumpFilePath,
-                        None,
                     )
 
                 romfileOutput.close()
-                bpy.ops.object.select_all(action="DESELECT")
-                obj.select_set(True)
-                context.view_layer.objects.active = obj
+                selectSingleObject(obj)
 
-                if os.path.exists(bpy.path.abspath(context.scene.outputRom)):
-                    os.remove(bpy.path.abspath(context.scene.outputRom))
-                os.rename(bpy.path.abspath(tempROM), bpy.path.abspath(context.scene.outputRom))
+                if os.path.exists(bpy.path.abspath(context.scene.fast64.sm64.output_rom)):
+                    os.remove(bpy.path.abspath(context.scene.fast64.sm64.output_rom))
+                os.rename(bpy.path.abspath(tempROM), bpy.path.abspath(context.scene.fast64.sm64.output_rom))
 
                 if context.scene.geoUseBank0:
                     self.report(
@@ -2967,7 +3036,7 @@ class SM64_ExportGeolayoutObject(ObjectDataExporter):
             self.cleanup_temp_object_data()
             applyRotation([obj], math.radians(-90), "X")
 
-            if context.scene.fast64.sm64.exportType == "Binary":
+            if context.scene.fast64.sm64.export_type == "Binary":
                 if romfileOutput is not None:
                     romfileOutput.close()
                 if tempROM is not None and os.path.exists(bpy.path.abspath(tempROM)):
@@ -2982,31 +3051,28 @@ class SM64_ExportGeolayoutArmature(bpy.types.Operator):
     bl_label = "Export Armature Geolayout"
     bl_options = {"REGISTER", "UNDO", "PRESET"}
 
+    export_obj: bpy.props.StringProperty()
+
     # Called on demand (i.e. button press, menu item)
     # Can also be called from operator search menu (Spacebar)
     def execute(self, context):
         romfileOutput = None
         tempROM = None
+        props = context.scene.fast64.sm64.combined_export
         try:
             armatureObj = None
             if context.mode != "OBJECT":
                 raise PluginError("Operator can only be used in object mode.")
-            if len(context.selected_objects) == 0:
-                raise PluginError("Armature not selected.")
-            armatureObj = context.active_object
+            armatureObj = bpy.data.objects.get(self.export_obj, None) or context.active_object
+            self.export_obj = ""
             if armatureObj.type != "ARMATURE":
                 raise PluginError("Armature not selected.")
 
             if len(armatureObj.children) == 0 or not isinstance(armatureObj.children[0].data, bpy.types.Mesh):
-                raise PluginError("Armature does not have any mesh children, or " + "has a non-mesh child.")
-            # if context.scene.saveCameraSettings and \
-            # 	context.scene.levelCamera is None:
-            # 	raise PluginError("Cannot save camera settings with no camera provided.")
-            # levelCamera = context.scene.levelCamera if \
-            # 	context.scene.saveCameraSettings else None
+                raise PluginError("Armature does not have any mesh children, or has a non-mesh child.")
 
             obj = armatureObj.children[0]
-            finalTransform = mathutils.Matrix.Identity(4)
+            final_transform = mathutils.Matrix.Identity(4)
 
             # get all switch option armatures as well
             linkedArmatures = [armatureObj]
@@ -3036,63 +3102,63 @@ class SM64_ExportGeolayoutArmature(bpy.types.Operator):
             applyRotation([armatureObj] + linkedArmatures, math.radians(90), "X")
 
             # You must ALSO apply object rotation after armature rotation.
-            bpy.ops.object.select_all(action="DESELECT")
+            deselectAllObjects()
             for linkedArmature, linkedMesh in linkedArmatureDict.items():
                 linkedMesh.select_set(True)
             obj.select_set(True)
             bpy.context.view_layer.objects.active = obj
             bpy.ops.object.transform_apply(location=False, rotation=True, scale=True, properties=False)
-            if context.scene.fast64.sm64.exportType == "C":
-                exportPath, levelName = getPathAndLevel(
-                    context.scene.geoCustomExport,
-                    context.scene.geoExportPath,
-                    context.scene.geoLevelName,
-                    context.scene.geoLevelOption,
+            if context.scene.fast64.sm64.export_type == "C":
+                export_path, level_name = getPathAndLevel(
+                    props.is_actor_custom_export,
+                    props.actor_custom_path,
+                    props.export_level_name,
+                    props.level_name,
                 )
 
-                saveTextures = bpy.context.scene.saveTextures
-                if not context.scene.geoCustomExport:
-                    applyBasicTweaks(exportPath)
+                save_textures = bpy.context.scene.saveTextures
+                if not props.is_actor_custom_export:
+                    applyBasicTweaks(export_path)
                 header, fileStatus = exportGeolayoutArmatureC(
                     armatureObj,
                     obj,
-                    finalTransform,
-                    exportPath,
-                    bpy.context.scene.geoTexDir,
-                    saveTextures,
-                    saveTextures and bpy.context.scene.geoSeparateTextureDef,
+                    final_transform,
+                    export_path,
+                    props.custom_include_directory,
+                    save_textures,
+                    save_textures and bpy.context.scene.geoSeparateTextureDef,
                     None,
-                    bpy.context.scene.geoGroupName,
-                    context.scene.geoExportHeaderType,
-                    context.scene.geoName,
-                    context.scene.geoStructName,
-                    levelName,
-                    context.scene.geoCustomExport,
+                    props.actor_group_name,
+                    props.export_header_type,
+                    props.obj_name_gfx,
+                    props.geo_name,
+                    level_name,
+                    props.is_actor_custom_export,
                     DLFormat.Static,
                 )
                 starSelectWarning(self, fileStatus)
                 self.report({"INFO"}, "Success!")
-            elif context.scene.fast64.sm64.exportType == "Insertable Binary":
+            elif context.scene.fast64.sm64.export_type == "Insertable Binary":
                 exportGeolayoutArmatureInsertableBinary(
                     armatureObj,
                     obj,
-                    finalTransform,
+                    final_transform,
                     bpy.path.abspath(bpy.context.scene.geoInsertableBinaryPath),
                     None,
                 )
                 self.report({"INFO"}, "Success! Data at " + context.scene.geoInsertableBinaryPath)
             else:
-                tempROM = tempName(context.scene.outputRom)
-                checkExpanded(bpy.path.abspath(context.scene.exportRom))
-                romfileExport = open(bpy.path.abspath(context.scene.exportRom), "rb")
-                shutil.copy(bpy.path.abspath(context.scene.exportRom), bpy.path.abspath(tempROM))
+                tempROM = tempName(context.scene.fast64.sm64.output_rom)
+                export_rom_checks(bpy.path.abspath(context.scene.fast64.sm64.export_rom))
+                romfileExport = open(bpy.path.abspath(context.scene.fast64.sm64.export_rom), "rb")
+                shutil.copy(bpy.path.abspath(context.scene.fast64.sm64.export_rom), bpy.path.abspath(tempROM))
                 romfileExport.close()
                 romfileOutput = open(bpy.path.abspath(tempROM), "rb+")
 
-                levelParsed = parseLevelAtPointer(romfileOutput, level_pointers[context.scene.levelGeoExport])
+                levelParsed = parse_level_binary(romfileOutput, props.level_name)
                 segmentData = levelParsed.segmentData
 
-                if context.scene.extendBank4:
+                if context.scene.fast64.sm64.extend_bank_4:
                     ExtendBank0x04(romfileOutput, segmentData, defaultExtendSegment4)
 
                 exportRange = [int(context.scene.geoExportStart, 16), int(context.scene.geoExportEnd, 16)]
@@ -3110,7 +3176,7 @@ class SM64_ExportGeolayoutArmature(bpy.types.Operator):
                         armatureObj,
                         obj,
                         exportRange,
-                        finalTransform,
+                        final_transform,
                         *modelLoadInfo,
                         textDumpFilePath,
                         getAddressFromRAMAddress(int(context.scene.geoRAMAddr, 16)),
@@ -3122,7 +3188,7 @@ class SM64_ExportGeolayoutArmature(bpy.types.Operator):
                         armatureObj,
                         obj,
                         exportRange,
-                        finalTransform,
+                        final_transform,
                         segmentData,
                         *modelLoadInfo,
                         textDumpFilePath,
@@ -3130,13 +3196,11 @@ class SM64_ExportGeolayoutArmature(bpy.types.Operator):
                     )
 
                 romfileOutput.close()
-                bpy.ops.object.select_all(action="DESELECT")
-                armatureObj.select_set(True)
-                context.view_layer.objects.active = armatureObj
+                selectSingleObject(armatureObj)
 
-                if os.path.exists(bpy.path.abspath(context.scene.outputRom)):
-                    os.remove(bpy.path.abspath(context.scene.outputRom))
-                os.rename(bpy.path.abspath(tempROM), bpy.path.abspath(context.scene.outputRom))
+                if os.path.exists(bpy.path.abspath(context.scene.fast64.sm64.output_rom)):
+                    os.remove(bpy.path.abspath(context.scene.fast64.sm64.output_rom))
+                os.rename(bpy.path.abspath(tempROM), bpy.path.abspath(context.scene.fast64.sm64.output_rom))
 
                 if context.scene.geoUseBank0:
                     self.report(
@@ -3172,7 +3236,7 @@ class SM64_ExportGeolayoutArmature(bpy.types.Operator):
 
             applyRotation([armatureObj] + linkedArmatures, math.radians(-90), "X")
 
-            if context.scene.fast64.sm64.exportType == "Binary":
+            if context.scene.fast64.sm64.export_type == "Binary":
                 if romfileOutput is not None:
                     romfileOutput.close()
                 if tempROM is not None and os.path.exists(bpy.path.abspath(tempROM)):
@@ -3187,108 +3251,16 @@ class SM64_ExportGeolayoutArmature(bpy.types.Operator):
 class SM64_ExportGeolayoutPanel(SM64_Panel):
     bl_idname = "SM64_PT_export_geolayout"
     bl_label = "SM64 Geolayout Exporter"
-    goal = "Export Object/Actor/Anim"
+    goal = "Object/Actor/Anim"
+    binary_only = True
 
     # called every frame
     def draw(self, context):
         col = self.layout.column()
         propsGeoE = col.operator(SM64_ExportGeolayoutArmature.bl_idname)
         propsGeoE = col.operator(SM64_ExportGeolayoutObject.bl_idname)
-
-        if context.scene.fast64.sm64.exportType == "C":
-            if context.scene.saveTextures:
-                if context.scene.geoCustomExport:
-                    prop_split(col, context.scene, "geoTexDir", "Texture Include Path")
-                col.prop(context.scene, "geoSeparateTextureDef")
-
-            col.prop(context.scene, "geoCustomExport")
-            if context.scene.geoCustomExport:
-                col.prop(context.scene, "geoExportPath")
-                prop_split(col, context.scene, "geoName", "Folder Name")
-                prop_split(col, context.scene, "geoStructName", "Geolayout Name")
-                customExportWarning(col)
-            else:
-                prop_split(col, context.scene, "geoExportHeaderType", "Export Type")
-                if context.scene.geoExportHeaderType == "Actor":
-                    prop_split(col, context.scene, "geoGroupName", "Group Name")
-
-                    """
-					if context.scene.geoName == 'marios_cap' or\
-						context.scene.geoName == 'marios_metal_cap' or\
-						context.scene.geoName == 'marios_wing_cap' or\
-						context.scene.geoName == 'marios_winged_metal_cap':
-						col.prop(context.scene, 'modifyOldGeo')
-					elif context.scene.geoName == 'mario_cap':
-						warningBox = col.box()
-						warningBox.label(text = 'WARNING: DO NOT REPLACE THIS ACTOR.', icon = "QUESTION")
-						warningBox.label(text = 'This contains geolayouts for all cap types.')
-						warningBox.label(text = 'Use one of these geolayout names instead:')
-						warningBox.label(text = ' - marios_cap')
-						warningBox.label(text = ' - marios_metal_cap')
-						warningBox.label(text = ' - marios_wing_cap')
-						warningBox.label(text = ' - marios_winged_metal_cap')
-
-					if context.scene.geoName == 'koopa_with_shell' or\
-						context.scene.geoName == 'koopa_without_shell':
-						col.prop(context.scene, 'modifyOldGeo')
-					elif context.scene.geoName == 'koopa':
-						warningBox = col.box()
-						warningBox.label(text = 'WARNING: DO NOT REPLACE THIS ACTOR.', icon = "QUESTION")
-						warningBox.label(text = 'This contains geolayouts for both koopa with and without shell.')
-						warningBox.label(text = 'Use one of these geolayout names instead:')
-						warningBox.label(text = ' - koopa_with_shell')
-						warningBox.label(text = ' - koopa_without_shell')
-
-					if context.scene.geoName == 'black_bobomb' or\
-						context.scene.geoName == 'bobomb_buddy':
-						col.prop(context.scene, 'modifyOldGeo')
-					elif context.scene.geoName == 'bobomb':
-						warningBox = col.box()
-						warningBox.label(text = 'WARNING: DO NOT REPLACE THIS ACTOR.', icon = "QUESTION")
-						warningBox.label(text = 'This contains geolayouts for both red and black bobombs.')
-						warningBox.label(text = 'Also note that this contains a display list used in bowling_ball.')
-						warningBox.label(text = 'Use one of these geolayout names instead:')
-						warningBox.label(text = ' - black_bobomb')
-						warningBox.label(text = ' - bobomb_buddy')
-
-					if context.scene.geoName == 'purple_marble':
-						col.prop(context.scene, 'modifyOldGeo')
-					elif context.scene.geoName == 'bubble':
-						warningBox = col.box()
-						warningBox.label(text = 'WARNING: SECONDARY GEOLAYOUTS.', icon = "QUESTION")
-						warningBox.label(text = 'If you replace this you must also replace purple_marble.')
-						warningBox.label(text = 'Otherwise you will get a compilation error.')
-					"""
-
-                elif context.scene.geoExportHeaderType == "Level":
-                    prop_split(col, context.scene, "geoLevelOption", "Level")
-                    if context.scene.geoLevelOption == "custom":
-                        prop_split(col, context.scene, "geoLevelName", "Level Name")
-                prop_split(col, context.scene, "geoName", "Folder Name")
-                prop_split(col, context.scene, "geoStructName", "Geolayout Name")
-                if context.scene.geoExportHeaderType == "Actor":
-                    if context.scene.geoName == "star":
-                        col.prop(context.scene, "replaceStarRefs")
-                    if context.scene.geoName == "transparent_star":
-                        col.prop(context.scene, "replaceTransparentStarRefs")
-                    if context.scene.geoName == "marios_cap":
-                        col.prop(context.scene, "replaceCapRefs")
-                infoBox = col.box()
-                infoBox.label(text="If a geolayout file contains multiple actors,")
-                infoBox.label(text="all other actors must also be replaced (with unique folder names)")
-                infoBox.label(text="to prevent compilation errors.")
-                decompFolderMessage(col)
-                writeBox = makeWriteInfoBox(col)
-                writeBoxExportType(
-                    writeBox,
-                    context.scene.geoExportHeaderType,
-                    context.scene.geoName,
-                    context.scene.geoLevelName,
-                    context.scene.geoLevelOption,
-                )
-
-            # extendedRAMLabel(col)
-        elif context.scene.fast64.sm64.exportType == "Insertable Binary":
+        props = context.scene.fast64.sm64.combined_export
+        if context.scene.fast64.sm64.export_type == "Insertable Binary":
             col.prop(context.scene, "geoInsertableBinaryPath")
         else:
             prop_split(col, context.scene, "geoExportStart", "Start Address")
@@ -3298,7 +3270,7 @@ class SM64_ExportGeolayoutPanel(SM64_Panel):
             if context.scene.geoUseBank0:
                 prop_split(col, context.scene, "geoRAMAddr", "RAM Address")
             else:
-                col.prop(context.scene, "levelGeoExport")
+                prop_split(col, props, "level_name", "Level")
 
             col.prop(context.scene, "overwriteModelLoad")
             if context.scene.overwriteModelLoad:
@@ -3331,7 +3303,6 @@ def sm64_geo_writer_register():
     for cls in sm64_geo_writer_classes:
         register_class(cls)
 
-    bpy.types.Scene.levelGeoExport = bpy.props.EnumProperty(items=level_enums, name="Level", default="HMC")
     bpy.types.Scene.geoExportStart = bpy.props.StringProperty(name="Start", default="11D8930")
     bpy.types.Scene.geoExportEnd = bpy.props.StringProperty(name="End", default="11FFF00")
 
@@ -3343,21 +3314,11 @@ def sm64_geo_writer_register():
 
     bpy.types.Scene.textDumpGeo = bpy.props.BoolProperty(name="Dump geolayout as text", default=False)
     bpy.types.Scene.textDumpGeoPath = bpy.props.StringProperty(name="Text Dump Path", subtype="FILE_PATH")
-    bpy.types.Scene.geoExportPath = bpy.props.StringProperty(name="Directory", subtype="FILE_PATH")
     bpy.types.Scene.geoUseBank0 = bpy.props.BoolProperty(name="Use Bank 0")
     bpy.types.Scene.geoRAMAddr = bpy.props.StringProperty(name="RAM Address", default="80000000")
-    bpy.types.Scene.geoTexDir = bpy.props.StringProperty(name="Include Path", default="actors/mario/")
     bpy.types.Scene.geoSeparateTextureDef = bpy.props.BoolProperty(name="Save texture.inc.c separately")
     bpy.types.Scene.geoInsertableBinaryPath = bpy.props.StringProperty(name="Filepath", subtype="FILE_PATH")
     bpy.types.Scene.geoIsSegPtr = bpy.props.BoolProperty(name="Is Segmented Address")
-    bpy.types.Scene.geoName = bpy.props.StringProperty(name="Directory Name", default="mario")
-    bpy.types.Scene.geoGroupName = bpy.props.StringProperty(name="Name", default="group0")
-    bpy.types.Scene.geoExportHeaderType = bpy.props.EnumProperty(
-        name="Header Export", items=enumExportHeaderType, default="Actor"
-    )
-    bpy.types.Scene.geoCustomExport = bpy.props.BoolProperty(name="Custom Export Path")
-    bpy.types.Scene.geoLevelName = bpy.props.StringProperty(name="Level", default="bob")
-    bpy.types.Scene.geoLevelOption = bpy.props.EnumProperty(items=enumLevelNames, name="Level", default="bob")
     bpy.types.Scene.replaceStarRefs = bpy.props.BoolProperty(
         name="Replace old DL references in other actors", default=True
     )
@@ -3368,14 +3329,12 @@ def sm64_geo_writer_register():
         name="Replace old DL references in other actors", default=True
     )
     bpy.types.Scene.modifyOldGeo = bpy.props.BoolProperty(name="Rename old geolayout to avoid conflicts", default=True)
-    bpy.types.Scene.geoStructName = bpy.props.StringProperty(name="Geolayout Name", default="mario_geo")
 
 
 def sm64_geo_writer_unregister():
     for cls in reversed(sm64_geo_writer_classes):
         unregister_class(cls)
 
-    del bpy.types.Scene.levelGeoExport
     del bpy.types.Scene.geoExportStart
     del bpy.types.Scene.geoExportEnd
     del bpy.types.Scene.overwriteModelLoad
@@ -3383,21 +3342,12 @@ def sm64_geo_writer_unregister():
     del bpy.types.Scene.modelID
     del bpy.types.Scene.textDumpGeo
     del bpy.types.Scene.textDumpGeoPath
-    del bpy.types.Scene.geoExportPath
     del bpy.types.Scene.geoUseBank0
     del bpy.types.Scene.geoRAMAddr
-    del bpy.types.Scene.geoTexDir
     del bpy.types.Scene.geoSeparateTextureDef
     del bpy.types.Scene.geoInsertableBinaryPath
     del bpy.types.Scene.geoIsSegPtr
-    del bpy.types.Scene.geoName
-    del bpy.types.Scene.geoGroupName
-    del bpy.types.Scene.geoExportHeaderType
-    del bpy.types.Scene.geoCustomExport
-    del bpy.types.Scene.geoLevelName
-    del bpy.types.Scene.geoLevelOption
     del bpy.types.Scene.replaceStarRefs
     del bpy.types.Scene.replaceTransparentStarRefs
     del bpy.types.Scene.replaceCapRefs
     del bpy.types.Scene.modifyOldGeo
-    del bpy.types.Scene.geoStructName

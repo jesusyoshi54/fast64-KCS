@@ -3,6 +3,7 @@ import bpy, math, os
 from bpy.types import (
     Attribute,
     Context,
+    Event,
     Image,
     Light,
     Material,
@@ -30,13 +31,27 @@ from bpy.utils import register_class, unregister_class
 from mathutils import Color
 
 from .f3d_enums import *
-from .f3d_gbi import get_F3D_GBI, GBL_c1, GBL_c2, enumTexScroll, isUcodeF3DEX1
+from .f3d_gbi import (
+    get_F3D_GBI,
+    enumTexScroll,
+    isUcodeF3DEX1,
+    isUcodeF3DEX3,
+    is_ucode_f3d,
+    is_ucode_t3d,
+    default_draw_layers,
+)
 from .f3d_material_presets import *
 from ..utility import *
-from ..render_settings import Fast64RenderSettings_Properties, update_scene_props_from_render_settings
-from .f3d_material_helpers import F3DMaterial_UpdateLock
+from ..render_settings import (
+    Fast64RenderSettings_Properties,
+    update_scene_props_from_render_settings,
+    ManualUpdatePreviewOperator,
+)
+from .f3d_material_helpers import F3DMaterial_UpdateLock, node_tree_copy
 from bpy.app.handlers import persistent
 from typing import Generator, Optional, Tuple, Any, Dict, Union
+
+F3D_MAT_CUR_VERSION = 6  # Increment this when changing the nodes
 
 F3DMaterialHash = Any  # giant tuple
 
@@ -112,24 +127,14 @@ drawLayerOOTtoSM64 = {
     "Overlay": "1",
 }
 
-drawLayerSM64Alpha = {
-    "0": "OPAQUE",
-    "1": "OPAQUE",
-    "2": "OPAQUE",
-    "3": "OPAQUE",
-    "4": "CLIP",
-    "5": "BLEND",
-    "6": "BLEND",
-    "7": "BLEND",
-}
 
-enumF3DMenu = [
-    ("Combiner", "Combiner", "Combiner"),
-    ("Sources", "Sources", "Sources"),
-    ("Geo", "Geo", "Geo"),
-    ("Upper", "Upper", "Upper"),
-    ("Lower", "Lower", "Lower"),
-]
+def menu_items_enum(_self, context):
+    items = ["Combiner", "Sources"]
+    if len(geo_modes_in_ucode(context.scene.f3d_type)) > 1:
+        items.append("Geo")
+    items.extend(["Upper", "Lower"])
+    return [(item, item, item) for item in items]
+
 
 enumF3DSource = [
     ("None", "None", "None"),
@@ -144,9 +149,76 @@ enumF3DSource = [
 ]
 
 defaultMaterialPresets = {
-    "Shaded Solid": {"SM64": "Shaded Solid", "OOT": "oot_shaded_solid"},
-    "Shaded Texture": {"SM64": "Shaded Texture", "OOT": "oot_shaded_texture"},
+    "Shaded Solid": {"SM64": "Shaded Solid", "OOT": "oot_shaded_solid", "MM": "oot_shaded_solid"},
+    "Shaded Texture": {"SM64": "Shaded Texture", "OOT": "oot_shaded_texture", "MM": "oot_shaded_texture"},
 }
+
+F3D_GEO_MODES = {
+    "zBuffer": "g_zbuffer",
+    "shade": "g_shade",
+    "cullFront": "g_cull_front",
+    "cullBack": "g_cull_back",
+    "fog": "g_fog",
+    "lighting": "g_lighting",
+    "texGen": "g_tex_gen",
+    "texGenLinear": "g_tex_gen_linear",
+    "loD": "g_lod",
+    "shadeSmooth": "g_shade_smooth",
+}
+
+F3DLX_GEO_MODES = {
+    "clipping": "g_clipping",
+}
+
+F3DEX3_GEO_MODES = {
+    "ambientOcclusion": "g_ambocclusion",
+    "attroffsetZ": "g_attroffset_z_enable",
+    "attroffsetST": "g_attroffset_st_enable",
+    "packedNormals": "g_packed_normals",
+    "lightToAlpha": "g_lighttoalpha",
+    "specularLighting": "g_lighting_specular",
+    "fresnelToColor": "g_fresnel_color",
+    "fresnelToAlpha": "g_fresnel_alpha",
+}
+
+T3D_GEO_MODES = {
+    "lighting": "g_lighting",
+    "cullFront": "g_cull_front",
+    "cullBack": "g_cull_back",
+    "fog": "g_fog",
+    "texGen": "g_tex_gen",
+}
+
+
+def add_prefix(string: str, prefix: str):
+    """Add prefix if not already present"""
+    return string if string.startswith(prefix) else prefix + string
+
+
+def geo_modes_in_ucode(UCODE_VER: str):
+    geo_modes = {}
+    if is_ucode_f3d(UCODE_VER):
+        geo_modes.update(F3D_GEO_MODES)
+        if isUcodeF3DEX1(UCODE_VER):
+            geo_modes.update(F3DLX_GEO_MODES)
+        if isUcodeF3DEX3(UCODE_VER):
+            geo_modes.update(F3DEX3_GEO_MODES)
+    if is_ucode_t3d(UCODE_VER):
+        geo_modes.update(T3D_GEO_MODES)
+    return geo_modes
+
+
+def sources_in_ucode(UCODE_VER: str):
+    sources = ["Primitive", "Environment", "Key", "Convert", "Fog"]
+    if not is_ucode_t3d(UCODE_VER) or is_ucode_f3d(UCODE_VER):
+        sources.extend(["Lighting", "Clip Ratio"])
+    if isUcodeF3DEX3(UCODE_VER):
+        sources.extend(["AO", "Fresnel", "ST Attr Offset", "Z Attr Offset"])
+    return sources
+
+
+def inherit_light_and_fog():
+    return is_ucode_t3d(bpy.context.scene.f3d_type)
 
 
 def getDefaultMaterialPreset(category):
@@ -165,7 +237,7 @@ def update_draw_layer(self, context):
         drawLayer = material.f3d_mat.draw_layer
         if context.scene.gameEditorMode == "SM64":
             drawLayer.oot = drawLayerSM64toOOT[drawLayer.sm64]
-        elif context.scene.gameEditorMode == "OOT":
+        elif context.scene.gameEditorMode in {"OOT", "MM"}:
             if material.f3d_mat.draw_layer.oot == "Opaque":
                 if int(material.f3d_mat.draw_layer.sm64) > 4:
                     material.f3d_mat.draw_layer.sm64 = "1"
@@ -177,16 +249,59 @@ def update_draw_layer(self, context):
         set_output_node_groups(material)
 
 
+def get_world_layer_defaults(scene, game_mode: str, layer: str):
+    world = scene.world
+    if world is None:
+        return default_draw_layers.get(game_mode, {}).get(layer, ("", ""))
+    if game_mode == "SM64":
+        return (
+            getattr(world, f"draw_layer_{layer}_cycle_1", ""),
+            getattr(world, f"draw_layer_{layer}_cycle_2", ""),
+        )
+    elif game_mode in {"OOT", "MM"}:
+        return (
+            getattr(world.ootDefaultRenderModes, f"{layer.lower()}Cycle1", ""),
+            getattr(world.ootDefaultRenderModes, f"{layer.lower()}Cycle2", ""),
+        )
+    else:
+        assert (
+            False
+        ), f"game_mode={game_mode} has no draw layer defaults, this function should not have been called at all with it"
+
+
 def rendermode_preset_to_advanced(material: bpy.types.Material):
     """
     Set all individual controls for the rendermode from the preset rendermode.
     """
-    settings = material.f3d_mat.rdp_settings
+    scene = bpy.context.scene
+    f3d_mat = material.f3d_mat
+    settings = f3d_mat.rdp_settings
     f3d = get_F3D_GBI()
 
-    if settings.rendermode_advanced_enabled:
-        # Already in advanced mode, don't overwrite this with the preset
+    if settings.rendermode_advanced_enabled and settings.set_rendermode:
+        # Rendermode is being set by the material and in advanced mode, don't overwrite any settings
         return
+
+    cycle_1, cycle_2 = settings.rendermode_preset_cycle_1, settings.rendermode_preset_cycle_2
+    if not settings.set_rendermode:
+        game_mode = scene.gameEditorMode
+        layer = getattr(f3d_mat.draw_layer, game_mode.lower(), None)
+        if layer is None:  # Game mode has no layer, don´t change anything
+            return
+
+        possible_cycle_1, possible_cycle_2 = get_world_layer_defaults(scene, game_mode, layer)
+        if getattr(f3d, possible_cycle_1, None) is not None and getattr(f3d, possible_cycle_2, None) is not None:
+            cycle_1, cycle_2 = possible_cycle_1, possible_cycle_2
+
+            # Some presets are not implemented in the blender enum, so print a warning and turn on advanced
+            try:
+                settings.rendermode_preset_cycle_1, settings.rendermode_preset_cycle_2 = cycle_1, cycle_2
+                settings.rendermode_advanced_enabled = False
+            except TypeError as exc:
+                print(
+                    f"Render mode presets {cycle_1} or {cycle_2} probably not included in render mode preset enum:\n{exc}",
+                )
+                settings.rendermode_advanced_enabled = True
 
     def get_with_default(preset, default):
         # Use the material's settings even if we are not setting rendermode.
@@ -196,11 +311,11 @@ def rendermode_preset_to_advanced(material: bpy.types.Material):
 
     is_two_cycle = settings.g_mdsft_cycletype == "G_CYC_2CYCLE"
     if is_two_cycle:
-        r1 = get_with_default(settings.rendermode_preset_cycle_1, f3d.G_RM_FOG_SHADE_A)
-        r2 = get_with_default(settings.rendermode_preset_cycle_2, f3d.G_RM_AA_ZB_OPA_SURF2)
+        r1 = get_with_default(cycle_1, f3d.G_RM_FOG_SHADE_A)
+        r2 = get_with_default(cycle_2, f3d.G_RM_AA_ZB_OPA_SURF2)
         r = r1 | r2
     else:
-        r = get_with_default(settings.rendermode_preset_cycle_1, f3d.G_RM_AA_ZB_OPA_SURF)
+        r = get_with_default(cycle_1, f3d.G_RM_AA_ZB_OPA_SURF)
         r1 = r
         # The cycle 1 bits are copied to the cycle 2 bits at export if in 1-cycle mode
         # (the hardware requires them to be the same). So, here we also move the cycle 1
@@ -230,24 +345,6 @@ def rendermode_preset_to_advanced(material: bpy.types.Material):
     settings.blend_b2 = f3d.blendMixDict[(r2 >> 16) & 3]
 
 
-def does_blender_use_color(settings: "RDPSettings", color: str, default_for_no_rendermode: bool = False) -> bool:
-    if not settings.set_rendermode:
-        return default_for_no_rendermode
-    is_two_cycle = settings.g_mdsft_cycletype == "G_CYC_2CYCLE"
-    return (
-        settings.blend_p1 == color
-        or settings.blend_m1 == color
-        or (is_two_cycle and (settings.blend_p2 == color or settings.blend_m2 == color))
-    )
-
-
-def does_blender_use_alpha(settings: "RDPSettings", alpha: str, default_for_no_rendermode: bool = False) -> bool:
-    if not settings.set_rendermode:
-        return default_for_no_rendermode
-    is_two_cycle = settings.g_mdsft_cycletype == "G_CYC_2CYCLE"
-    return settings.blend_a1 == alpha or (is_two_cycle and settings.blend_a2 == alpha)
-
-
 def does_blender_use_mix(settings: "RDPSettings", mix: str, default_for_no_rendermode: bool = False) -> bool:
     if not settings.set_rendermode:
         return default_for_no_rendermode
@@ -255,14 +352,10 @@ def does_blender_use_mix(settings: "RDPSettings", mix: str, default_for_no_rende
     return settings.blend_b1 == mix or (is_two_cycle and settings.blend_b2 == mix)
 
 
-def is_blender_equation_equal(
-    settings: "RDPSettings", cycle: int, p: str, a: str, m: str, b: str, default_for_no_rendermode: bool = False
-) -> bool:
+def is_blender_equation_equal(settings: "RDPSettings", cycle: int, p: str, a: str, m: str, b: str) -> bool:
     assert cycle in {1, 2, -1}  # -1 = last cycle
     if cycle == -1:
         cycle = 2 if settings.g_mdsft_cycletype == "G_CYC_2CYCLE" else 1
-    if not settings.set_rendermode:
-        return default_for_no_rendermode
     return (
         getattr(settings, f"blend_p{cycle}") == p
         and getattr(settings, f"blend_a{cycle}") == a
@@ -271,7 +364,7 @@ def is_blender_equation_equal(
     )
 
 
-def is_blender_doing_fog(settings: "RDPSettings", default_for_no_rendermode: bool) -> bool:
+def is_blender_doing_fog(settings: "RDPSettings") -> bool:
     return is_blender_equation_equal(
         settings,
         # If 2 cycle, fog must be in first cycle.
@@ -283,27 +376,36 @@ def is_blender_doing_fog(settings: "RDPSettings", default_for_no_rendermode: boo
         # is color in and 1-A.
         "G_BL_CLR_IN",
         "G_BL_1MA",
-        default_for_no_rendermode,
     )
 
 
-def get_blend_method(material: bpy.types.Material) -> str:
+def get_output_method(material: bpy.types.Material) -> str:
+    rendermode_preset_to_advanced(material)  # Make sure advanced settings are updated
     settings = material.f3d_mat.rdp_settings
-    if not settings.set_rendermode:
-        return drawLayerSM64Alpha[material.f3d_mat.draw_layer.sm64]
     if settings.cvg_x_alpha:
         return "CLIP"
     if settings.force_bl and is_blender_equation_equal(
         settings, -1, "G_BL_CLR_IN", "G_BL_A_IN", "G_BL_CLR_MEM", "G_BL_1MA"
     ):
-        return "BLEND"
-    return "OPAQUE"
+        return "XLU"
+    return "OPA"
 
 
 def update_blend_method(material: Material, context):
-    material.blend_method = get_blend_method(material)
-    if material.blend_method == "CLIP":
-        material.alpha_threshold = 0.125
+    blend_mode = get_output_method(material)
+    if material.f3d_mat.rdp_settings.zmode == "ZMODE_DEC":
+        blend_mode = "DECAL"
+    if bpy.app.version >= (4, 2, 0):
+        if blend_mode == "CLIP":
+            material.surface_render_method = "DITHERED"
+        else:
+            material.surface_render_method = "BLENDED"
+    elif blend_mode == "OPA":
+        material.blend_method = "OPAQUE"
+    elif blend_mode == "CLIP":
+        material.blend_method = "CLIP"
+    elif blend_mode in {"XLU", "DECAL"}:
+        material.blend_method = "BLEND"
 
 
 class DrawLayerProperty(PropertyGroup):
@@ -417,6 +519,7 @@ def all_combiner_uses(f3d_mat: "F3DMaterialProperty") -> dict[str, bool]:
 
 
 def ui_geo_mode(settings, dataHolder, layout, useDropdown):
+    f3d = get_F3D_GBI()
     inputGroup = layout.column()
     if useDropdown:
         inputGroup.prop(
@@ -426,126 +529,152 @@ def ui_geo_mode(settings, dataHolder, layout, useDropdown):
             icon="TRIA_DOWN" if dataHolder.menu_geo else "TRIA_RIGHT",
         )
     if not useDropdown or dataHolder.menu_geo:
+        disable_dependent = False  # Don't disable dependent props in world defaults
+
+        def should_draw(*props):
+            return any(settings.has_prop_in_ucode(prop) for prop in props)
+
+        def is_on(*props):
+            return all(settings.is_geo_mode_on(prop) for prop in props)
+
+        def draw_mode(layout: UILayout, *props):
+            failed = False
+            for prop in props:
+                if settings.has_prop_in_ucode(prop):
+                    layout.prop(settings, prop)
+                else:
+                    failed = True
+            return not failed
 
         def indentGroup(parent: UILayout, textOrProp: Union[str, "F3DMaterialProperty"], isText: bool) -> UILayout:
+            if not isText and not should_draw(textOrProp):
+                return parent.column(align=True)
             c = parent.column(align=True)
             if isText:
                 c.label(text=textOrProp)
+                enable = True
             else:
                 c.prop(settings, textOrProp)
-                if not getattr(settings, textOrProp):
-                    return None
+                enable = getattr(settings, textOrProp)
             c = c.split(factor=0.1)
             c.label(text="")
             c = c.column(align=True)
+            c.enabled = enable or not disable_dependent
             return c
 
-        isF3DEX3 = bpy.context.scene.f3d_type == "F3DEX3"
-        lightFxPrereq = isF3DEX3 and settings.g_lighting
         ccWarnings = shadeInCC = False
         blendWarnings = shadeInBlender = zInBlender = False
         if isinstance(dataHolder, F3DMaterialProperty):
             ccWarnings = True
             ccUse = all_combiner_uses(dataHolder)
             shadeInCC = ccUse["Shade"] or ccUse["Shade Alpha"]
+            disable_dependent = True
             if settings.set_rendermode:
                 blendWarnings = True
-                shadeInBlender = does_blender_use_alpha(settings, "G_BL_A_SHADE")
+                shadeInBlender = settings.does_blender_use_input("G_BL_A_SHADE")
                 zInBlender = settings.z_cmp or settings.z_upd
 
-        inputGroup.prop(settings, "g_shade_smooth")
+        draw_mode(inputGroup, "g_shade_smooth")
 
-        c = indentGroup(inputGroup, "g_lighting", False)
-        if c is not None:
-            if ccWarnings and not shadeInCC and not settings.g_tex_gen:
-                c.label(text="Shade not used in CC, can disable lighting.", icon="INFO")
-            if isF3DEX3:
-                c.prop(settings, "g_packed_normals")
-                c.prop(settings, "g_lighting_specular")
-                c.prop(settings, "g_ambocclusion")
+        if f3d.F3D_GBI:
+            c = indentGroup(inputGroup, "g_lighting", False)
+        else:  # don't indent outside f3d
+            c = inputGroup
+            draw_mode(c, "g_lighting")
+        if ccWarnings and not shadeInCC and is_on("g_lighting") and not is_on("g_tex_gen"):
+            multilineLabel(c, "Shade not used in CC, can disable\nlighting.", icon="INFO")
+        draw_mode(c, "g_packed_normals", "g_lighting_specular", "g_ambocclusion", "g_fresnel_color")
+        if should_draw("g_tex_gen_linear"):
             d = indentGroup(c, "g_tex_gen", False)
-            if d is not None:
-                d.prop(settings, "g_tex_gen_linear")
+        else:
+            draw_mode(c, "g_tex_gen")
+            d = c
+        draw_mode(d, "g_tex_gen_linear")
 
-        if lightFxPrereq and settings.g_fresnel_color:
+        if is_ucode_t3d(f3d.F3D_VER):
+            shadeColorLabel = "Lighting * vertex color"
+        if is_on("g_fresnel_color"):
             shadeColorLabel = "Fresnel"
-        elif not settings.g_lighting or (lightFxPrereq and settings.g_lighttoalpha):
+        elif not is_on("g_lighting") or is_on("g_lighttoalpha"):
             shadeColorLabel = "Vertex color"
-        elif lightFxPrereq and settings.g_packed_normals and not settings.g_lighttoalpha:
+        elif is_on("g_lighting") and is_on("g_packed_normals") and not is_on("g_lighttoalpha"):
             shadeColorLabel = "Lighting * vertex color"
         else:
             shadeColorLabel = "Lighting"
-        if lightFxPrereq:
-            c = indentGroup(inputGroup, f"Shade color = {shadeColorLabel}:", True)
-            c.prop(settings, "g_fresnel_color")
-        else:
-            inputGroup.column().label(text=f"Shade color = {shadeColorLabel}")
 
+        inputGroup.column().label(text=f"Shade color = {shadeColorLabel}")
+
+        draw_mode(inputGroup, "g_fog")
         shadowMapInShadeAlpha = False
-        if settings.g_fog:
+        if is_on("g_fog"):
             shadeAlphaLabel = "Fog"
-        elif lightFxPrereq and settings.g_fresnel_alpha:
+        elif is_on("g_lighting", "g_fresnel_alpha"):
             shadeAlphaLabel = "Fresnel"
-        elif lightFxPrereq and settings.g_lighttoalpha:
+        elif is_on("g_lighting", "g_lighttoalpha"):
             shadeAlphaLabel = "Light intensity"
-        elif lightFxPrereq and settings.g_ambocclusion:
+        elif is_on("g_lighting", "g_ambocclusion"):
             shadeAlphaLabel = "Shadow map / AO in vtx alpha"
             shadowMapInShadeAlpha = True
         else:
             shadeAlphaLabel = "Vtx alpha"
-        c = indentGroup(inputGroup, f"Shade alpha = {shadeAlphaLabel}:", True)
-        if lightFxPrereq:
-            c.prop(settings, "g_lighttoalpha")
-            c.prop(settings, "g_fresnel_alpha")
-        c.prop(settings, "g_fog")
-        if lightFxPrereq and settings.g_fog and settings.g_fresnel_alpha:
-            c.label(text="Fog overrides Fresnel Alpha.", icon="ERROR")
-        if lightFxPrereq and settings.g_fog and settings.g_lighttoalpha:
-            c.label(text="Fog overrides Light-to-Alpha.", icon="ERROR")
-        if lightFxPrereq and settings.g_fresnel_alpha and settings.g_lighttoalpha:
-            c.label(text="Fresnel Alpha overrides Light-to-Alpha.", icon="ERROR")
-        if shadowMapInShadeAlpha and ccUse["Shade Alpha"]:
-            c.label(text="Shadow map = shade alpha used in CC, probably wrong.", icon="INFO")
-        if settings.g_fog and ccUse["Shade Alpha"]:
-            c.label(text="Fog = shade alpha used in CC, probably wrong.", icon="INFO")
-        if blendWarnings and shadeInBlender and not settings.g_fog:
-            c.label(text="Rendermode uses shade alpha, probably fog.", icon="INFO")
-        elif blendWarnings and not shadeInBlender and settings.g_fog:
-            c.label(text="Fog not used in rendermode / blender, can disable.", icon="INFO")
 
-        if isF3DEX3:
-            c = indentGroup(inputGroup, "Attribute offsets:", True)
-            c.prop(settings, "g_attroffset_st_enable")
-            c.prop(settings, "g_attroffset_z_enable")
+        warnings, errors = [], []
+        if is_on("g_lighting", "g_fog", "g_fresnel_alpha"):
+            errors.append("Fog overrides Fresnel Alpha.")
+        if is_on("g_lighting", "g_fog", "g_lighttoalpha"):
+            errors.append("Fog overrides Light-to-Alpha.")
+        if is_on("g_lighting", "g_fresnel_alpha", "g_lighttoalpha"):
+            errors.append("Fresnel Alpha overrides Light-to-Alpha.")
+        if shadowMapInShadeAlpha and ccWarnings and ccUse["Shade Alpha"]:
+            warnings.append("Shadow map = shade alpha used in CC, probably wrong.")
+        if is_on("g_fog") and ccWarnings and ccUse["Shade Alpha"]:
+            warnings.append("Fog = shade alpha used in CC, probably wrong.")
+        if blendWarnings and shadeInBlender and not is_on("g_fog"):
+            warnings.append("Rendermode uses shade alpha, probably fog.")
+        elif blendWarnings and not shadeInBlender and is_on("g_fog"):
+            warnings.append("Fog not used in rendermode / blender, can disable.")
 
-        c = indentGroup(inputGroup, "Face culling:", True)
-        c.prop(settings, "g_cull_front")
-        c.prop(settings, "g_cull_back")
-        if settings.g_cull_front and settings.g_cull_back:
-            c.label(text="Nothing will be drawn.", icon="ERROR")
+        if should_draw("g_lighttoalpha", "g_fresnel_alpha") or warnings or errors:
+            c = indentGroup(inputGroup, f"Shade alpha = {shadeAlphaLabel}:", True)
+            draw_mode(c, "g_lighttoalpha", "g_fresnel_alpha")
+            if warnings:
+                multilineLabel(c, "\n".join(warnings), "INFO")
+            if errors:
+                multilineLabel(c, "\n".join(errors), "ERROR")
+        else:
+            inputGroup.column().label(text=f"Shade alpha = {shadeAlphaLabel}")
 
-        c = indentGroup(inputGroup, "Disable if not using:", True)
-        c.prop(settings, "g_zbuffer")
-        if blendWarnings and not settings.g_zbuffer and zInBlender:
-            c.label(text="Rendermode / blender using Z, must enable.", icon="ERROR")
-        elif blendWarnings and settings.g_zbuffer and not zInBlender:
-            c.label(text="Z is not being used, can disable.", icon="INFO")
-        c.prop(settings, "g_shade")
-        if ccWarnings and not settings.g_shade and (shadeInCC or shadeInBlender):
-            if shadeInCC and shadeInBlender:
-                where = "CC and blender"
-            elif shadeInCC:
-                where = "CC"
-            else:
-                where = "rendermode / blender"
-            c.label(text=f"Shade in use in {where}, must enable.", icon="ERROR")
-        elif ccWarnings and settings.g_shade and not shadeInCC and not shadeInBlender:
-            c.label(text="Shade is not being used, can disable.", icon="INFO")
+        if should_draw("g_attroffset_st_enable", "g_attroffset_z_enable"):
+            indentGroup(inputGroup, "Attribute offsets:", True)
+            draw_mode(inputGroup, "g_attroffset_st_enable", "g_attroffset_z_enable")
 
-        c = indentGroup(inputGroup, "Not useful:", True)
-        c.prop(settings, "g_lod")
-        if isUcodeF3DEX1(bpy.context.scene.f3d_type):
-            c.prop(settings, "g_clipping")
+        if should_draw("g_cull_front", "g_cull_back"):
+            c = indentGroup(inputGroup, "Face culling:", True)
+            draw_mode(c, "g_cull_front", "g_cull_back")
+            if is_on("g_cull_front", "g_cull_back"):
+                c.label(text="Nothing will be drawn.", icon="ERROR")
+
+        if should_draw("g_zbuffer", "g_shade"):
+            c = indentGroup(inputGroup, "Disable if not using:", True)
+            draw_mode(c, "g_zbuffer", "g_shade")
+            if blendWarnings and not is_on("g_zbuffer") and zInBlender:
+                c.label(text="Rendermode / blender using Z, must enable.", icon="ERROR")
+            elif blendWarnings and is_on("g_zbuffer") and not zInBlender:
+                c.label(text="Z is not being used, can disable.", icon="INFO")
+            if ccWarnings and not is_on("g_shade") and (shadeInCC or shadeInBlender):
+                if shadeInCC and shadeInBlender:
+                    where = "CC and blender"
+                elif shadeInCC:
+                    where = "CC"
+                else:
+                    where = "rendermode / blender"
+                c.label(text=f"Shade in use in {where}, must enable.", icon="ERROR")
+            elif ccWarnings and is_on("g_shade") and not shadeInCC and not shadeInBlender:
+                c.label(text="Shade is not being used, can disable.", icon="INFO")
+
+        if should_draw("g_lod", "g_clipping"):
+            c = indentGroup(inputGroup, "Not useful:", True)
+            draw_mode(c, "g_lod", "g_clipping")
 
 
 def ui_upper_mode(settings, dataHolder, layout: UILayout, useDropdown):
@@ -563,6 +692,17 @@ def ui_upper_mode(settings, dataHolder, layout: UILayout, useDropdown):
         prop_split(inputGroup, settings, "g_mdsft_combkey", "Chroma Key")
         prop_split(inputGroup, settings, "g_mdsft_textconv", "Texture Convert")
         prop_split(inputGroup, settings, "g_mdsft_text_filt", "Texture Filter")
+        textlut_col = inputGroup.column()
+        tlut_mode = get_textlut_mode(dataHolder, True) if isinstance(dataHolder, F3DMaterialProperty) else None
+        if tlut_mode:
+            textlut_col.enabled = False
+            split = textlut_col.split(factor=0.5)
+            split.label(text="Texture LUT (Auto)")
+            box = split.box()
+            box.label(text={"G_TT_NONE": "None"}.get(tlut_mode, tlut_mode.lstrip("G_TT_")))
+            box.scale_y = 0.5
+        else:
+            prop_split(textlut_col, settings, "g_mdsft_textlut", "Texture LUT")
         prop_split(inputGroup, settings, "g_mdsft_textlod", "Texture LOD (Mipmapping)")
         if settings.g_mdsft_textlod == "G_TL_LOD":
             inputGroup.prop(settings, "num_textures_mipmapped", text="Number of Mipmaps")
@@ -606,8 +746,9 @@ def ui_other(settings, dataHolder, layout, useDropdown):
             dataHolder, "menu_other", text="Other Settings", icon="TRIA_DOWN" if dataHolder.menu_other else "TRIA_RIGHT"
         )
     if not useDropdown or dataHolder.menu_other:
-        clipRatioGroup = inputGroup.column()
-        prop_split(clipRatioGroup, settings, "clip_ratio", "Clip Ratio")
+        if "Clip Ratio" in sources_in_ucode(bpy.context.scene.f3d_type):
+            clipRatioGroup = inputGroup.column()
+            prop_split(clipRatioGroup, settings, "clip_ratio", "Clip Ratio")
 
         if isinstance(dataHolder, Material) or isinstance(dataHolder, F3DMaterialProperty):
             blend_color_group = layout.row()
@@ -615,7 +756,8 @@ def ui_other(settings, dataHolder, layout, useDropdown):
             prop_input = blend_color_group.column()
             prop_input_name.prop(dataHolder, "set_blend", text="Blend Color")
             prop_input.prop(dataHolder, "blend_color", text="")
-            prop_input.enabled = dataHolder.set_blend
+            if not get_addon_preferences().allow_changing_unset_material_props:
+                prop_input.enabled = dataHolder.set_blend
 
 
 def tmemUsageUI(layout, textureProp):
@@ -628,6 +770,26 @@ def tmemUsageUI(layout, textureProp):
             tmemSizeWarning = layout.box()
             tmemSizeWarning.label(text="WARNING: Texture size is too large.")
             tmemSizeWarning.label(text="Note that width will be internally padded to 64 bit boundaries.")
+
+
+def rendermode_presets_checks(material: "F3DMaterialProperty"):
+    rdp: RDPSettings = material.rdp_settings
+
+    f3d = get_F3D_GBI()
+    no_flags_1 = rdp.rendermode_preset_cycle_1 in f3d.rendermodePresetsWithoutFlags
+    if rdp.g_mdsft_cycletype == "G_CYC_2CYCLE":
+        no_flags_2 = rdp.rendermode_preset_cycle_2 in f3d.rendermodePresetsWithoutFlags
+        if no_flags_1 and no_flags_2:
+            raise PluginError(
+                "Invalid combination of rendermode presets.\nNeither of these presets sets the rendermode flags."
+            )
+        elif not no_flags_1 and not no_flags_2:
+            raise PluginError(
+                "Invalid combination of rendermode presets.\nBoth of these presets set the rendermode flags."
+            )
+    else:
+        if no_flags_1:
+            raise PluginError("Invalid rendermode preset in 1-cycle.\nThis preset does not set the rendermode flags.")
 
 
 # UI Assumptions:
@@ -693,7 +855,8 @@ class F3DPanel(Panel):
         prop_input.prop(f3dMat, "prim_color", text="")
         prop_input.prop(f3dMat, "prim_lod_frac", text="Prim LOD Fraction")
         prop_input.prop(f3dMat, "prim_lod_min", text="Min LOD Ratio")
-        prop_input.enabled = setProp
+        if not get_addon_preferences().allow_changing_unset_material_props:
+            prop_input.enabled = setProp
         return inputGroup
 
     def ui_env(self, material, layout, showCheckBox):
@@ -707,7 +870,8 @@ class F3DPanel(Panel):
             prop_input_name.label(text="Environment Color")
         prop_input.prop(material.f3d_mat, "env_color", text="")
         setProp = material.f3d_mat.set_env
-        prop_input.enabled = setProp
+        if not get_addon_preferences().allow_changing_unset_material_props:
+            prop_input.enabled = setProp
         return inputGroup
 
     def ui_chroma(self, material, layout, name, setName, setProp, showCheckBox):
@@ -724,10 +888,13 @@ class F3DPanel(Panel):
         prop_input.prop(f3d_mat, "key_width", text="Width")
         if f3d_mat.key_width[0] > 1 or f3d_mat.key_width[1] > 1 or f3d_mat.key_width[2] > 1:
             layout.box().label(text="NOTE: Keying is disabled for channels with width > 1.")
-        prop_input.enabled = setProp
+        if not get_addon_preferences().allow_changing_unset_material_props:
+            prop_input.enabled = setProp
         return inputGroup
 
     def ui_lights(self, f3d_mat: "F3DMaterialProperty", layout: UILayout, name, showCheckBox):
+        if inherit_light_and_fog():
+            return
         inputGroup = layout.row()
         prop_input_left = inputGroup.column()
         prop_input = inputGroup.column()
@@ -736,9 +903,10 @@ class F3DPanel(Panel):
         else:
             prop_input_left.label(text=name)
 
-        prop_input_left.enabled = f3d_mat.rdp_settings.g_lighting and f3d_mat.rdp_settings.g_shade
+        settings = f3d_mat.rdp_settings
+        prop_input_left.enabled = settings.is_geo_mode_on("g_lighting") and settings.is_geo_mode_on("g_shade")
         lightSettings: UILayout = prop_input.column()
-        if f3d_mat.rdp_settings.g_lighting:
+        if settings.is_geo_mode_on("g_lighting"):
             prop_input_left.separator(factor=0.25)
             light_controls = prop_input_left.box()
             light_controls.enabled = f3d_mat.set_lights
@@ -767,8 +935,6 @@ class F3DPanel(Panel):
                     lightSettings.prop_search(f3d_mat, "f3d_light6", bpy.data, "lights", text="")
                 if f3d_mat.f3d_light6 is not None:
                     lightSettings.prop_search(f3d_mat, "f3d_light7", bpy.data, "lights", text="")
-
-            prop_input.enabled = f3d_mat.set_lights and f3d_mat.rdp_settings.g_lighting and f3d_mat.rdp_settings.g_shade
 
         return inputGroup
 
@@ -805,7 +971,8 @@ class F3DPanel(Panel):
         prop_k5.prop(material, "k5", text="K5")
         prop_k5.label(text=str(int(material.k5 * 255)))
 
-        prop_input.enabled = material.set_k0_5
+        if not get_addon_preferences().allow_changing_unset_material_props:
+            prop_input.enabled = material.set_k0_5
         return inputGroup
 
     def ui_lower_render_mode(self, material, layout, useDropdown):
@@ -826,34 +993,10 @@ class F3DPanel(Panel):
             renderGroup = inputGroup.column()
             renderGroup.prop(material.rdp_settings, "rendermode_advanced_enabled", text="Show Advanced Settings")
             if not material.rdp_settings.rendermode_advanced_enabled:
-                f3d = get_F3D_GBI()
                 prop_split(renderGroup, material.rdp_settings, "rendermode_preset_cycle_1", "Render Mode")
-                no_flags_1 = material.rdp_settings.rendermode_preset_cycle_1 in f3d.rendermodePresetsWithoutFlags
                 if is_two_cycle:
                     prop_split(renderGroup, material.rdp_settings, "rendermode_preset_cycle_2", "Render Mode Cycle 2")
-                    no_flags_2 = material.rdp_settings.rendermode_preset_cycle_2 in f3d.rendermodePresetsWithoutFlags
-                    if no_flags_1 and no_flags_2:
-                        multilineLabel(
-                            renderGroup.box(),
-                            "Invalid combination of rendermode presets.\n"
-                            + "Neither of these presets sets the rendermode flags.",
-                            "ERROR",
-                        )
-                    elif not no_flags_1 and not no_flags_2:
-                        multilineLabel(
-                            renderGroup.box(),
-                            "Invalid combination of rendermode presets.\n"
-                            + "Both of these presets set the rendermode flags.",
-                            "ERROR",
-                        )
-                else:
-                    if no_flags_1:
-                        multilineLabel(
-                            renderGroup.box(),
-                            "Invalid rendermode preset in 1-cycle.\n"
-                            + "This preset does not set the rendermode flags.",
-                            "ERROR",
-                        )
+                run_and_draw_errors(renderGroup, rendermode_presets_checks, material)
             else:
                 render_mode.draw_UI_adv_set(renderGroup)
 
@@ -912,11 +1055,12 @@ class F3DPanel(Panel):
     def ui_draw_layer(self, material, layout, context):
         if context.scene.gameEditorMode == "SM64":
             prop_split(layout, material.f3d_mat.draw_layer, "sm64", "Draw Layer")
-        elif context.scene.gameEditorMode == "OOT":
+        elif context.scene.gameEditorMode in {"OOT", "MM"}:
             prop_split(layout, material.f3d_mat.draw_layer, "oot", "Draw Layer")
 
     def ui_misc(self, f3dMat: "F3DMaterialProperty", inputCol: UILayout, showCheckBox: bool) -> None:
-        if f3dMat.rdp_settings.g_ambocclusion:
+        sources = sources_in_ucode(bpy.context.scene.f3d_type)
+        if "AO" in sources and f3dMat.rdp_settings.g_ambocclusion:
             if showCheckBox or f3dMat.set_ao:
                 inputGroup = inputCol.column()
             if showCheckBox:
@@ -926,7 +1070,7 @@ class F3DPanel(Panel):
                 prop_split(inputGroup.row(), f3dMat, "ao_directional", "AO Directional")
                 prop_split(inputGroup.row(), f3dMat, "ao_point", "AO Point")
 
-        if f3dMat.rdp_settings.g_fresnel_color or f3dMat.rdp_settings.g_fresnel_alpha:
+        if "Fresnel" in sources and f3dMat.rdp_settings.g_fresnel_color or f3dMat.rdp_settings.g_fresnel_alpha:
             if showCheckBox or f3dMat.set_fresnel:
                 inputGroup = inputCol.column()
             if showCheckBox:
@@ -935,7 +1079,7 @@ class F3DPanel(Panel):
                 prop_split(inputGroup.row(), f3dMat, "fresnel_lo", "Fresnel Lo")
                 prop_split(inputGroup.row(), f3dMat, "fresnel_hi", "Fresnel Hi")
 
-        if f3dMat.rdp_settings.g_attroffset_st_enable:
+        if "ST Attr Offset" in sources and f3dMat.rdp_settings.g_attroffset_st_enable:
             if showCheckBox or f3dMat.set_attroffs_st:
                 inputGroup = inputCol.column()
             if showCheckBox:
@@ -943,7 +1087,7 @@ class F3DPanel(Panel):
             if f3dMat.set_attroffs_st:
                 prop_split(inputGroup.row(), f3dMat, "attroffs_st", "ST Attr Offset")
 
-        if f3dMat.rdp_settings.g_attroffset_z_enable:
+        if "Z Attr Offset" in sources and f3dMat.rdp_settings.g_attroffset_z_enable:
             if showCheckBox or f3dMat.set_attroffs_z:
                 inputGroup = inputCol.column()
             if showCheckBox:
@@ -951,20 +1095,35 @@ class F3DPanel(Panel):
             if f3dMat.set_attroffs_z:
                 prop_split(inputGroup.row(), f3dMat, "attroffs_z", "Z Attr Offset")
 
-        if (
-            f3dMat.rdp_settings.g_fog
-            or does_blender_use_color(f3dMat.rdp_settings, "G_BL_CLR_FOG")
-            or does_blender_use_alpha(f3dMat.rdp_settings, "G_BL_A_FOG")
-        ):
+        if "Fog" in sources and f3dMat.rdp_settings.using_fog and not inherit_light_and_fog():
             if showCheckBox or f3dMat.set_fog:
                 inputGroup = inputCol.column()
             if showCheckBox:
                 inputGroup.prop(f3dMat, "set_fog", text="Set Fog")
             if f3dMat.set_fog:
-                inputGroup.prop(f3dMat, "use_global_fog", text="Use Global Fog (SM64)")
-                if f3dMat.use_global_fog:
-                    inputGroup.label(text="Only applies to levels (area fog settings).", icon="INFO")
-                else:
+                draw_fog = True
+                if bpy.context.scene.gameEditorMode == "SM64":
+                    obj, area_obj = bpy.context.object.parent, None
+                    while obj:
+                        if obj.type == "EMPTY" and obj.sm64_obj_type == "Area Root" and obj.fast64.sm64.area.set_fog:
+                            area_obj = obj
+                            break
+                        obj = obj.parent
+                    if area_obj:
+                        inputGroup.prop(f3dMat, "use_global_fog", text=f'Use Area "{area_obj.name}"\'s Fog')
+                        if f3dMat.use_global_fog:
+                            settings_col = inputGroup.column()
+                            settings_col.enabled = not f3dMat.use_global_fog
+                            prop_split(settings_col.row(), area_obj, "area_fog_color", "Fog Color")
+                            prop_split(settings_col.row(), area_obj, "area_fog_position", "Fog Range")
+                            draw_fog = False
+                    else:
+                        # show setting for preview
+                        inputGroup.prop(f3dMat, "use_global_fog", text="Use Area's Fog")
+                        inputGroup.label(
+                            text="Preview only in this context, no area fog settings to pick up", icon="INFO"
+                        )
+                if draw_fog:
                     prop_split(inputGroup.row(), f3dMat, "fog_color", "Fog Color")
                     prop_split(inputGroup.row(), f3dMat, "fog_position", "Fog Range")
 
@@ -1060,17 +1219,16 @@ class F3DPanel(Panel):
 
     def checkDrawLayersWarnings(self, f3dMat: "F3DMaterialProperty", useDict: Dict[str, bool], layout: UILayout):
         settings = f3dMat.rdp_settings
-        isF3DEX3 = bpy.context.scene.f3d_type == "F3DEX3"
-        lightFxPrereq = isF3DEX3 and settings.g_lighting
-        anyUseShadeAlpha = useDict["Shade Alpha"] or does_blender_use_alpha(settings, "G_BL_A_SHADE")
+        f3d_type = bpy.context.scene.f3d_type
+        anyUseShadeAlpha = useDict["Shade Alpha"] or settings.does_blender_use_input("G_BL_A_SHADE")
 
-        g_lighting = settings.g_lighting
-        g_fog = settings.g_fog
-        g_packed_normals = lightFxPrereq and settings.g_packed_normals
-        g_ambocclusion = lightFxPrereq and settings.g_ambocclusion
-        g_lighttoalpha = lightFxPrereq and settings.g_lighttoalpha
-        g_fresnel_color = lightFxPrereq and settings.g_fresnel_color
-        g_fresnel_alpha = lightFxPrereq and settings.g_fresnel_alpha
+        g_lighting = settings.is_geo_mode_on("g_lighting") or is_ucode_t3d(f3d_type)
+        g_fog = settings.is_geo_mode_on("g_fog")
+        g_packed_normals = settings.is_geo_mode_on("g_packed_normals") or is_ucode_t3d(f3d_type)
+        g_ambocclusion = settings.is_geo_mode_on("g_ambocclusion")
+        g_lighttoalpha = settings.is_geo_mode_on("g_lighttoalpha")
+        g_fresnel_color = settings.is_geo_mode_on("g_fresnel_color")
+        g_fresnel_alpha = settings.is_geo_mode_on("g_fresnel_alpha")
 
         usesVertexColor = useDict["Shade"] and (not g_lighting or (g_packed_normals and not g_fresnel_color))
         usesVertexAlpha = anyUseShadeAlpha and (g_ambocclusion or not (g_fog or g_lighttoalpha or g_fresnel_alpha))
@@ -1088,9 +1246,7 @@ class F3DPanel(Panel):
             noticeBox.label(text='They must be called "Col" and "Alpha".', icon="IMAGE_ALPHA")
 
     def checkDrawMixedCIWarning(self, layout, useDict, f3dMat):
-        useTex0 = useDict["Texture 0"] and f3dMat.tex0.tex_set
-        useTex1 = useDict["Texture 1"] and f3dMat.tex1.tex_set
-        if not useTex0 or not useTex1:
+        if not (f3dMat.is_multi_tex and (f3dMat.tex0.tex_set and f3dMat.tex1.tex_set)):
             return
         isTex0CI = f3dMat.tex0.tex_format[:2] == "CI"
         isTex1CI = f3dMat.tex1.tex_format[:2] == "CI"
@@ -1100,14 +1256,13 @@ class F3DPanel(Panel):
             layout.box().column().label(text="Two CI textures must use the same CI format.", icon="ERROR")
 
     def draw_simple(self, f3dMat, material, layout, context):
+        f3d = get_F3D_GBI()
         self.ui_uvCheck(layout, context)
 
         inputCol = layout.column()
         useDict = all_combiner_uses(f3dMat)
 
         self.checkDrawLayersWarnings(f3dMat, useDict, layout)
-
-        useMultitexture = useDict["Texture 0"] and useDict["Texture 1"] and f3dMat.tex0.tex_set and f3dMat.tex1.tex_set
 
         self.checkDrawMixedCIWarning(inputCol, useDict, f3dMat)
         canUseLargeTextures = material.mat_ver > 3 and material.f3d_mat.use_large_textures
@@ -1117,7 +1272,7 @@ class F3DPanel(Panel):
         if useDict["Texture 1"] and f3dMat.tex1.tex_set:
             ui_image(canUseLargeTextures, inputCol, material, f3dMat.tex1, "Texture 1", False)
 
-        if useMultitexture:
+        if f3dMat.is_multi_tex:
             inputCol.prop(f3dMat, "uv_basis", text="UV Basis")
 
         if useDict["Texture"]:
@@ -1130,7 +1285,12 @@ class F3DPanel(Panel):
         if useDict["Environment"] and f3dMat.set_env:
             self.ui_env(material, inputCol, False)
 
-        showLightProperty = f3dMat.set_lights and f3dMat.rdp_settings.g_lighting and f3dMat.rdp_settings.g_shade
+        showLightProperty = (
+            f3dMat.set_lights
+            and "Lighting" in sources_in_ucode(bpy.context.scene.f3d_type)
+            and f3dMat.rdp_settings.is_geo_mode_on("g_lighting")
+            and f3dMat.rdp_settings.is_geo_mode_on("g_shade")
+        )
         if useDict["Shade"] and showLightProperty:
             self.ui_lights(f3dMat, inputCol, "Lighting", False)
 
@@ -1146,6 +1306,7 @@ class F3DPanel(Panel):
         layout.row().prop(material, "menu_tab", expand=True)
         menuTab = material.menu_tab
         useDict = all_combiner_uses(f3dMat)
+        f3d = get_F3D_GBI()
 
         if menuTab == "Combiner":
             self.ui_draw_layer(material, layout, context)
@@ -1165,7 +1326,8 @@ class F3DPanel(Panel):
             combinerBox = layout.box()
             combinerBox.prop(f3dMat, "set_combiner", text="Color Combiner (Color = (A - B) * C + D)")
             combinerCol = combinerBox.row().split(factor=0.45)
-            combinerCol.enabled = f3dMat.set_combiner
+            if not get_addon_preferences().allow_changing_unset_material_props:
+                combinerCol.enabled = f3dMat.set_combiner
             drawCCProps(combinerCol, f3dMat.combiner1, False)
             drawCCProps(combinerCol, f3dMat.combiner1, True, not f3dMat.use_cel_shading)
             if f3dMat.use_cel_shading:
@@ -1176,7 +1338,8 @@ class F3DPanel(Panel):
             if is_two_cycle:
                 combinerBox2 = layout.box()
                 combinerBox2.label(text="Color Combiner Cycle 2")
-                combinerBox2.enabled = f3dMat.set_combiner
+                if not get_addon_preferences().allow_changing_unset_material_props:
+                    combinerBox2.enabled = f3dMat.set_combiner
                 combinerCol2 = combinerBox2.row().split(factor=0.45)
                 drawCCProps(combinerCol2, f3dMat.combiner2, False)
                 drawCCProps(combinerCol2, f3dMat.combiner2, True)
@@ -1196,8 +1359,6 @@ class F3DPanel(Panel):
 
             inputCol = layout.column()
 
-            useMultitexture = useDict["Texture 0"] and useDict["Texture 1"]
-
             self.checkDrawMixedCIWarning(inputCol, useDict, f3dMat)
             canUseLargeTextures = material.mat_ver > 3 and material.f3d_mat.use_large_textures
             if useDict["Texture 0"]:
@@ -1206,7 +1367,7 @@ class F3DPanel(Panel):
             if useDict["Texture 1"]:
                 ui_image(canUseLargeTextures, inputCol, material, f3dMat.tex1, "Texture 1", True)
 
-            if useMultitexture:
+            if f3dMat.is_multi_tex:
                 inputCol.prop(f3dMat, "uv_basis", text="UV Basis")
 
             if useDict["Texture"]:
@@ -1219,7 +1380,7 @@ class F3DPanel(Panel):
             if useDict["Environment"]:
                 self.ui_env(material, inputCol, True)
 
-            if useDict["Shade"]:
+            if useDict["Shade"] and "Lighting" in sources_in_ucode(bpy.context.scene.f3d_type):
                 self.ui_lights(f3dMat, inputCol, "Lighting", True)
 
             if useDict["Key"]:
@@ -1259,6 +1420,15 @@ class F3DPanel(Panel):
         titleCol = layout.column()
         titleCol.box().label(text="F3D Material Inspector")
 
+        if material.mat_ver < 5:
+            box = layout.box().column()
+            box.label(
+                text=f"Material version is outdated (V{material.mat_ver})",
+                icon="ORPHAN_DATA",
+            )
+            box.operator("object.convert_f3d_update")
+            return
+
         presetCol = layout.column()
         split = presetCol.split(factor=0.33)
         split.label(text="Preset")
@@ -1287,6 +1457,31 @@ class F3DPanel(Panel):
             r = layout.row()
             r.enabled = False
             r.label(text="Use Cel Shading (requires F3DEX3)", icon="TRIA_RIGHT")
+
+        layout.operator(RecreateF3DNodes.bl_idname)
+
+
+class F3DMeshPanel(Panel):
+    bl_label = "F3D Mesh Inspector"
+    bl_idname = "F3D_PT_Mesh_Inspector"
+    bl_space_type = "PROPERTIES"
+    bl_region_type = "WINDOW"
+    bl_context = "object"
+    bl_options = {"HIDE_HEADER"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.object.type == "MESH"
+
+    def draw(self, context):
+        new_gbi = not get_F3D_GBI().F3D_OLD_GBI
+        col = self.layout.box().column()
+        col.box().label(text=self.bl_label, icon="MESH_DATA")
+        row = col.row()
+        row.enabled = new_gbi
+        row.prop(context.object, "use_f3d_culling")
+        if not new_gbi:
+            col.label(text="Only available in F3DEX and up", icon="INFO")
 
 
 def ui_tileScroll(tex, name, layout):
@@ -1373,7 +1568,7 @@ def ui_procAnim(material, layout, useTex0, useTex1, title, useDropdown):
 
 
 def update_node_values(self, context, update_preset):
-    if hasattr(context.scene, "world") and self == context.scene.world.rdp_defaults:
+    if hasattr(context.scene, "world") and self == create_or_get_world(context.scene).rdp_defaults:
         pass
 
     with F3DMaterial_UpdateLock(get_material_from_context(context)) as material:
@@ -1383,6 +1578,26 @@ def update_node_values(self, context, update_preset):
         update_node_values_of_material(material, context)
         if update_preset:
             material.f3d_mat.presetName = "Custom"
+
+
+def update_all_node_values(material, context):
+    update_node_values_without_preset(material, context)
+    update_tex_values_manual(material, context)
+    update_rendermode_preset(material, context)
+
+
+def update_all_material_nodes(self, context):
+    for material in bpy.data.materials:
+        if material.is_f3d and material.mat_ver >= F3D_MAT_CUR_VERSION:
+            with context.temp_override(material=material):
+                update_all_node_values(material, context)
+
+
+def update_world_default_rendermode(self, context):
+    for material in bpy.data.materials:
+        if material.is_f3d and material.mat_ver >= F3D_MAT_CUR_VERSION:
+            with context.temp_override(material=material):
+                update_rendermode_preset(material, context)
 
 
 def update_node_values_with_preset(self, context):
@@ -1542,35 +1757,35 @@ def update_node_combiner(material, combinerInputs, cycleIndex):
 def update_fog_nodes(material: Material, context: Context):
     nodes = material.node_tree.nodes
     f3dMat: "F3DMaterialProperty" = material.f3d_mat
-    shade_alpha_is_fog = material.f3d_mat.rdp_settings.g_fog
-
-    nodes["Shade Color"].inputs["Fog"].default_value = int(shade_alpha_is_fog)
 
     fogBlender: ShaderNodeGroup = nodes["FogBlender"]
     # if NOT setting rendermode, it is more likely that the user is setting
     # rendermodes in code, so to be safe we'll enable fog. Plus we are checking
     # that fog is enabled in the geometry mode, so if so that's probably the intent.
     fogBlender.node_tree = bpy.data.node_groups[
-        "FogBlender_On"
-        if shade_alpha_is_fog and is_blender_doing_fog(material.f3d_mat.rdp_settings, True)
-        else "FogBlender_Off"
+        ("FogBlender_On" if is_blender_doing_fog(material.f3d_mat.rdp_settings) else "FogBlender_Off")
     ]
 
-    if shade_alpha_is_fog:
-        inherit_fog = f3dMat.use_global_fog or not f3dMat.set_fog
-        if inherit_fog:
-            link_if_none_exist(material, nodes["SceneProperties"].outputs["FogColor"], nodes["FogColor"].inputs[0])
-            link_if_none_exist(material, nodes["GlobalFogColor"].outputs[0], fogBlender.inputs["Fog Color"])
-            link_if_none_exist(
-                material, nodes["SceneProperties"].outputs["FogNear"], nodes["CalcFog"].inputs["FogNear"]
-            )
-            link_if_none_exist(material, nodes["SceneProperties"].outputs["FogFar"], nodes["CalcFog"].inputs["FogFar"])
-        else:
-            remove_first_link_if_exists(material, nodes["FogBlender"].inputs["Fog Color"].links)
-            remove_first_link_if_exists(material, nodes["CalcFog"].inputs["FogNear"].links)
-            remove_first_link_if_exists(material, nodes["CalcFog"].inputs["FogFar"].links)
+    remove_first_link_if_exists(material, fogBlender.inputs["FogAmount"].links)
+    if material.f3d_mat.rdp_settings.g_fog:
+        material.node_tree.links.new(nodes["CalcFog"].outputs["FogAmount"], fogBlender.inputs["FogAmount"])
+    else:  # If fog is not being calculated, pass in shade alpha
+        material.node_tree.links.new(nodes["Shade Color"].outputs["Alpha"], fogBlender.inputs["FogAmount"])
 
-        fogBlender.inputs["Fog Color"].default_value = f3dMat.fog_color
+    if (
+        (bpy.context.scene.gameEditorMode == "SM64" and f3dMat.use_global_fog)
+        or not f3dMat.set_fog
+        or inherit_light_and_fog()
+    ):  # Inherit fog
+        link_if_none_exist(material, nodes["SceneProperties"].outputs["FogColor"], nodes["FogColor"].inputs[0])
+        link_if_none_exist(material, nodes["GlobalFogColor"].outputs[0], fogBlender.inputs["Fog Color"])
+        link_if_none_exist(material, nodes["SceneProperties"].outputs["FogNear"], nodes["CalcFog"].inputs["FogNear"])
+        link_if_none_exist(material, nodes["SceneProperties"].outputs["FogFar"], nodes["CalcFog"].inputs["FogFar"])
+    else:
+        remove_first_link_if_exists(material, nodes["FogBlender"].inputs["Fog Color"].links)
+        remove_first_link_if_exists(material, nodes["CalcFog"].inputs["FogNear"].links)
+        remove_first_link_if_exists(material, nodes["CalcFog"].inputs["FogFar"].links)
+        fogBlender.inputs["Fog Color"].default_value = s_rgb_alpha_1_tuple(f3dMat.fog_color)
         nodes["CalcFog"].inputs["FogNear"].default_value = f3dMat.fog_position[0]
         nodes["CalcFog"].inputs["FogFar"].default_value = f3dMat.fog_position[1]
 
@@ -1585,7 +1800,7 @@ def update_noise_nodes(material: Material):
         nodes["F3DNoiseFactor"].node_tree = noise_group
 
 
-def update_combiner_connections(material: Material, context: Context, combiner: (int | None) = None):
+def update_combiner_connections(material: Material, context: Context, combiner: int | None = None):
     f3dMat: "F3DMaterialProperty" = material.f3d_mat
 
     update_noise_nodes(material)
@@ -1620,20 +1835,31 @@ def update_combiner_connections(material: Material, context: Context, combiner: 
 
 def set_output_node_groups(material: Material):
     nodes = material.node_tree.nodes
-    f3dMat: "F3DMaterialProperty" = material.f3d_mat
-    is_two_cycle = f3dMat.rdp_settings.g_mdsft_cycletype == "G_CYC_2CYCLE"
-
     output_node = nodes["OUTPUT"]
-    if is_two_cycle:
-        if material.blend_method == "OPAQUE":
-            output_node.node_tree = bpy.data.node_groups["OUTPUT_2CYCLE_OPA"]
-        else:
-            output_node.node_tree = bpy.data.node_groups["OUTPUT_2CYCLE_XLU"]
-    else:
-        if material.blend_method == "OPAQUE":
-            output_node.node_tree = bpy.data.node_groups["OUTPUT_1CYCLE_OPA"]
-        else:
-            output_node.node_tree = bpy.data.node_groups["OUTPUT_1CYCLE_XLU"]
+    f3dMat: "F3DMaterialProperty" = material.f3d_mat
+    cycle = f3dMat.rdp_settings.g_mdsft_cycletype.lstrip("G_CYC_").rstrip("_CYCLE")
+    output_method = get_output_method(material)
+    if bpy.app.version < (4, 2, 0) and output_method == "CLIP":
+        output_method = "XLU"
+        material.alpha_threshold = 0.125
+
+    output_group_name = f"OUTPUT_{cycle}CYCLE_{output_method}"
+    output_group = bpy.data.node_groups[output_group_name]
+    output_node.node_tree = output_group
+
+    for inp in output_node.inputs:
+        remove_first_link_if_exists(material, inp.links)
+    output_node.inputs["Cycle_C_1"].default_value = (0.0, 0.0, 0.0, 1.0)
+    output_node.inputs["Cycle_A_1"].default_value = 0.5
+    output_node.inputs["Cycle_C_2"].default_value = (0.0, 0.0, 0.0, 1.0)
+    output_node.inputs["Cycle_A_2"].default_value = 0.5
+    if output_method == "CLIP":
+        output_node.inputs["Alpha Threshold"].default_value = 0.125
+    material.node_tree.links.new(nodes["Cycle_1"].outputs["Color"], output_node.inputs["Cycle_C_1"])
+    material.node_tree.links.new(nodes["Cycle_1"].outputs["Alpha"], output_node.inputs["Cycle_A_1"])
+    material.node_tree.links.new(nodes["FogBlender"].outputs["Color"], output_node.inputs["Cycle_C_2"])
+    material.node_tree.links.new(nodes["Cycle_2"].outputs["Alpha"], output_node.inputs["Cycle_A_2"])
+    material.node_tree.links.new(output_node.outputs[0], nodes["Material Output F3D"].inputs[0])
 
 
 def update_light_colors(material, context):
@@ -1650,44 +1876,34 @@ def update_light_colors(material, context):
 
         f3dMat.ambient_light_color = new_amb
 
-    if f3dMat.set_lights:
-        remove_first_link_if_exists(material, nodes["Shade Color"].inputs["Shade Color"].links)
-        remove_first_link_if_exists(material, nodes["Shade Color"].inputs["Ambient Color"].links)
+    if f3dMat.set_lights or inherit_light_and_fog():
+        remove_first_link_if_exists(material, nodes["Shade Color"].inputs["AmbientColor"].links)
+        remove_first_link_if_exists(material, nodes["Shade Color"].inputs["Light0Color"].links)
+        remove_first_link_if_exists(material, nodes["Shade Color"].inputs["Light1Color"].links)
 
         # TODO: feature to toggle gamma correction
-        light = f3dMat.default_light_color
+        light0 = f3dMat.default_light_color
+        light1 = [0.0, 0.0, 0.0, 1.0]
         if not f3dMat.use_default_lighting:
-            if f3dMat.f3d_light1 is not None:
-                light = f3dMat.f3d_light1.color
-            else:
-                light = [1.0, 1.0, 1.0, 1.0]
+            light0 = f3dMat.f3d_light1.color if f3dMat.f3d_light1 is not None else [1.0, 1.0, 1.0, 1.0]
+            light1 = f3dMat.f3d_light2.color if f3dMat.f3d_light2 is not None else light1
 
-        corrected_col = gammaCorrect(light)
-        corrected_col.append(1.0)
-        corrected_amb = gammaCorrect(f3dMat.ambient_light_color)
-        corrected_amb.append(1.0)
-
-        nodes["Shade Color"].inputs["Shade Color"].default_value = tuple(c for c in corrected_col)
-        nodes["Shade Color"].inputs["Ambient Color"].default_value = tuple(c for c in corrected_amb)
+        nodes["Shade Color"].inputs["AmbientColor"].default_value = s_rgb_alpha_1_tuple(f3dMat.ambient_light_color)
+        nodes["Shade Color"].inputs["Light0Color"].default_value = s_rgb_alpha_1_tuple(light0)
+        nodes["Shade Color"].inputs["Light1Color"].default_value = s_rgb_alpha_1_tuple(light1)
     else:
-        col = [1.0, 1.0, 1.0, 1.0]
-        amb_col = [0.5, 0.5, 0.5, 1.0]
-        nodes["Shade Color"].inputs["Shade Color"].default_value = tuple(c for c in col)
-        nodes["Shade Color"].inputs["Ambient Color"].default_value = tuple(c for c in amb_col)
-        link_if_none_exist(material, nodes["ShadeColOut"].outputs[0], nodes["Shade Color"].inputs["Shade Color"])
-        link_if_none_exist(material, nodes["AmbientColOut"].outputs[0], nodes["Shade Color"].inputs["Ambient Color"])
+        nodes["Shade Color"].inputs["AmbientColor"].default_value = (0.5, 0.5, 0.5, 1.0)
+        nodes["Shade Color"].inputs["Light0Color"].default_value = (1.0, 1.0, 1.0, 1.0)
+        nodes["Shade Color"].inputs["Light1Color"].default_value = (0.0, 0.0, 0.0, 1.0)
+        link_if_none_exist(material, nodes["AmbientColorOut"].outputs[0], nodes["Shade Color"].inputs["AmbientColor"])
+        link_if_none_exist(material, nodes["Light0ColorOut"].outputs[0], nodes["Shade Color"].inputs["Light0Color"])
+        link_if_none_exist(material, nodes["Light1ColorOut"].outputs[0], nodes["Shade Color"].inputs["Light1Color"])
 
 
 def update_color_node(combiner_inputs, color: Color, prefix: str):
     """Function for updating either Prim or Env colors"""
     # TODO: feature to toggle gamma correction
-    corrected_prim = gammaCorrect(color)
-    combiner_inputs[f"{prefix} Color"].default_value = (
-        corrected_prim[0],
-        corrected_prim[1],
-        corrected_prim[2],
-        1.0,
-    )
+    combiner_inputs[f"{prefix} Color"].default_value = s_rgb_alpha_1_tuple(color)
     combiner_inputs[f"{prefix} Alpha"].default_value = color[3]
 
 
@@ -1707,30 +1923,51 @@ def get_color_input_update_callback(attr_name="", prefix=""):
 
 
 def update_node_values_of_material(material: Material, context):
-    nodes = material.node_tree.nodes
+    check_or_ask_color_management(context)
 
     update_blend_method(material, context)
     if not has_f3d_nodes(material):
         return
 
     f3dMat: "F3DMaterialProperty" = material.f3d_mat
+    settings: RDPSettings = f3dMat.rdp_settings
 
     update_combiner_connections(material, context)
 
     set_output_node_groups(material)
 
-    if f3dMat.rdp_settings.g_tex_gen:
-        if f3dMat.rdp_settings.g_tex_gen_linear:
+    nodes = material.node_tree.nodes
+
+    if (settings.is_geo_mode_on("g_lighting") or is_ucode_t3d(context.scene.f3d_type)) and settings.is_geo_mode_on(
+        "g_tex_gen"
+    ):
+        if settings.is_geo_mode_on("g_tex_gen_linear"):
             nodes["UV"].node_tree = bpy.data.node_groups["UV_EnvMap_Linear"]
         else:
             nodes["UV"].node_tree = bpy.data.node_groups["UV_EnvMap"]
     else:
         nodes["UV"].node_tree = bpy.data.node_groups["UV"]
 
-    if f3dMat.rdp_settings.g_lighting:
-        nodes["Shade Color"].node_tree = bpy.data.node_groups["ShdCol_L"]
-    else:
-        nodes["Shade Color"].node_tree = bpy.data.node_groups["ShdCol_V"]
+    shdcol_inputs = nodes["Shade Color"].inputs
+    for propName in [
+        "g_ambocclusion",
+        "g_packed_normals",
+        "g_lighttoalpha",
+        "g_lighting_specular",
+        "g_fresnel_color",
+        "g_fresnel_alpha",
+        "g_fog",
+        "g_lighting",
+    ]:
+        shdcol_inputs[propName.upper()].default_value = f3dMat.rdp_settings.is_geo_mode_on(propName)
+    if is_ucode_t3d(bpy.context.scene.f3d_type):  # Tiny3d always uses lighting * vertex color
+        shdcol_inputs["G_PACKED_NORMALS"].default_value = True
+
+    shdcol_inputs["AO Ambient"].default_value = f3dMat.ao_ambient
+    shdcol_inputs["AO Directional"].default_value = f3dMat.ao_directional
+    shdcol_inputs["AO Point"].default_value = f3dMat.ao_point
+    shdcol_inputs["Fresnel Lo"].default_value = f3dMat.fresnel_lo
+    shdcol_inputs["Fresnel Hi"].default_value = f3dMat.fresnel_hi
 
     update_light_colors(material, context)
 
@@ -1754,7 +1991,6 @@ def update_node_values_of_material(material: Material, context):
     material.use_backface_culling = f3dMat.rdp_settings.g_cull_back
 
     update_tex_values_manual(material, context)
-    update_blend_method(material, context)
     update_fog_nodes(material, context)
 
 
@@ -1906,9 +2142,6 @@ def update_tex_values_index(self: Material, *, texProperty: "TextureProperty", t
 
     if tex_size:  # only returns tex size if a texture is being set
         if tex_size[0] > 0 and tex_size[1] > 0:
-            if texProperty.autoprop:
-                setAutoProp(texProperty.S, tex_size[0])
-                setAutoProp(texProperty.T, tex_size[1])
             update_tex_values_field(self, texProperty, tex_size, texIndex)
 
             texFormat = texProperty.tex_format
@@ -1925,23 +2158,90 @@ def update_tex_values_index(self: Material, *, texProperty: "TextureProperty", t
                     tex_I_node.node_tree = desired_node
 
 
+def get_color_info_from_tex(tex: bpy.types.Image):
+    is_greyscale, has_alpha_4_bit, has_alpha_1_bit = True, False, False
+    rgba_colors: set[int] = set()
+
+    pixels, channel_count = tex.pixels, tex.channels
+
+    for x in range(tex.size[0]):
+        for y in range(tex.size[1]):  # N64 is -Y, Blender is +Y, in this context this doesn´t matter
+            pixel_color = [1, 1, 1, 1]
+            for field in range(channel_count):
+                pixel_color[field] = pixels[(y * tex.size[0] + x) * channel_count + field]
+            rgba_colors.add(getRGBA16Tuple(pixel_color))
+
+            if not (pixel_color[0] == pixel_color[1] and pixel_color[1] == pixel_color[2]):
+                is_greyscale = False
+
+            if pixel_color[3] < 0.9375:
+                has_alpha_4_bit = True
+            if pixel_color[3] < 0.5:
+                has_alpha_1_bit = True
+
+    return is_greyscale, has_alpha_1_bit, has_alpha_4_bit, rgba_colors
+
+
+def get_optimal_format(tex: bpy.types.Image | None, prefer_rgba_over_ci: bool):
+    if not tex:
+        return "RGBA16"
+
+    n_size = tex.size[0] * tex.size[1]
+    if n_size > 8192:  # Image is too big
+        return "RGBA16"
+
+    is_greyscale, has_alpha_1_bit, has_alpha_4_bit, rgba_colors = get_color_info_from_tex(tex)
+
+    if is_greyscale:
+        if n_size > 4096:
+            if has_alpha_1_bit:
+                return "IA4"
+            return "I4"
+
+        if has_alpha_4_bit:
+            return "IA8"
+
+        return "I8"
+    else:
+        if len(rgba_colors) <= 16 and (not prefer_rgba_over_ci or n_size > 2048):
+            return "CI4"
+        if not prefer_rgba_over_ci and len(rgba_colors) <= 256:
+            return "CI8"
+
+    return "RGBA16"
+
+
 def update_tex_values_and_formats(self, context):
     with F3DMaterial_UpdateLock(get_material_from_context(context)) as material:
         if not material:
             return
 
-        f3d_mat = context.material.f3d_mat
-        useDict = all_combiner_uses(f3d_mat)
-        isMultiTexture = (
-            useDict["Texture 0"]
-            and f3d_mat.tex0.tex is not None
-            and useDict["Texture 1"]
-            and f3d_mat.tex1.tex is not None
-        )
-        if self.tex is not None:
-            self.tex_format = getOptimalFormat(self.tex, self.tex_format, isMultiTexture)
+        settings_props = context.scene.fast64.settings
+        if not settings_props.auto_pick_texture_format:
+            update_tex_values_manual(material, context)
+            return
 
-        update_tex_values_manual(context.material, context)
+        f3d_mat: F3DMaterialProperty = material.f3d_mat
+        useDict = all_combiner_uses(f3d_mat)
+        tex0_props = f3d_mat.tex0
+        tex1_props = f3d_mat.tex1
+
+        tex0, tex1 = tex0_props.tex if useDict["Texture 0"] else None, (
+            tex1_props.tex if useDict["Texture 1"] else None
+        )
+
+        if tex0:
+            tex0_props.tex_format = get_optimal_format(tex0, settings_props.prefer_rgba_over_ci)
+        if tex1:
+            tex1_props.tex_format = get_optimal_format(tex1, settings_props.prefer_rgba_over_ci)
+
+        if tex0 and tex1:
+            if tex0_props.tex_format.startswith("CI") and not tex1_props.tex_format.startswith("CI"):
+                tex0_props.tex_format = "RGBA16"
+            elif tex1_props.tex_format.startswith("CI") and not tex0_props.tex_format.startswith("CI"):
+                tex1_props.tex_format = "RGBA16"
+
+        update_tex_values_manual(material, context)
 
 
 def update_tex_values(self, context):
@@ -1958,18 +2258,26 @@ def update_tex_values(self, context):
 
 
 def get_tex_basis_size(f3d_mat: "F3DMaterialProperty"):
-    tex_size = None
-    if f3d_mat.tex0.tex is not None and f3d_mat.tex1.tex is not None:
-        return f3d_mat.tex0.tex.size if f3d_mat.uv_basis == "TEXEL0" else f3d_mat.tex1.tex.size
-    elif f3d_mat.tex0.tex is not None:
-        return f3d_mat.tex0.tex.size
-    elif f3d_mat.tex1.tex is not None:
-        return f3d_mat.tex1.tex.size
-    return tex_size
+    if (uv_basis := f3d_mat.uv_basis_index) is None:
+        return [0, 0]
+    tex_prop: TextureProperty | None = getattr(f3d_mat, f"tex{uv_basis}", None)
+    if tex_prop is None:
+        return [0, 0]
+    return tex_prop.tex_size
 
 
 def get_tex_gen_size(tex_size: list[int | float]):
     return (tex_size[0] - 1) / 1024, (tex_size[1] - 1) / 1024
+
+
+def get_textlut_mode(f3d_mat: "F3DMaterialProperty", inherit_from_tex: bool = False):
+    use_dict = all_combiner_uses(f3d_mat)
+    textures = [f3d_mat.tex0] if use_dict["Texture 0"] and f3d_mat.tex0.tex_set else []
+    textures += [f3d_mat.tex1] if use_dict["Texture 1"] and f3d_mat.tex1.tex_set else []
+    tlut_modes = [tex.tlut_mode for tex in textures]
+    if tlut_modes and tlut_modes[0] == tlut_modes[-1]:
+        return tlut_modes[0]
+    return None if inherit_from_tex else f3d_mat.rdp_settings.g_mdsft_textlut
 
 
 def update_tex_values_manual(material: Material, context, prop_path=None):
@@ -1978,6 +2286,8 @@ def update_tex_values_manual(material: Material, context, prop_path=None):
     texture_settings = nodes["TextureSettings"]
     texture_inputs: NodeInputs = texture_settings.inputs
     useDict = all_combiner_uses(f3dMat)
+
+    f3dMat.rdp_settings.g_mdsft_textlut = get_textlut_mode(f3dMat)
 
     tex0_used = useDict["Texture 0"] and f3dMat.tex0.tex is not None
     tex1_used = useDict["Texture 1"] and f3dMat.tex1.tex is not None
@@ -1990,7 +2300,8 @@ def update_tex_values_manual(material: Material, context, prop_path=None):
     elif texture_settings.mute:
         texture_settings.mute = False
 
-    isTexGen = f3dMat.rdp_settings.g_tex_gen  # linear requires tex gen to be enabled as well
+    # linear requires tex gen to be enabled as well
+    isTexGen = f3dMat.rdp_settings.g_lighting and f3dMat.rdp_settings.g_tex_gen
 
     if f3dMat.scale_autoprop:
         if isTexGen:
@@ -2010,10 +2321,7 @@ def update_tex_values_manual(material: Material, context, prop_path=None):
             texture_inputs["1 T TexSize"].default_value = f3dMat.tex1.tex.size[0]
 
     uv_basis: ShaderNodeGroup = nodes["UV Basis"]
-    if f3dMat.uv_basis == "TEXEL0":
-        uv_basis.node_tree = bpy.data.node_groups["UV Basis 0"]
-    else:
-        uv_basis.node_tree = bpy.data.node_groups["UV Basis 1"]
+    uv_basis.node_tree = bpy.data.node_groups[f"UV Basis {f3dMat.uv_basis_index}"]
 
     if not isTexGen:
         uv_basis.inputs["S Scale"].default_value = f3dMat.tex_scale[0]
@@ -2094,11 +2402,26 @@ def update_preset_manual_v4(material, preset):
     if preset == "Shaded Texture":
         preset = "sm64_shaded_texture"
     if preset.lower() != "custom":
-        material.f3d_update_flag = True
-        with bpy.context.temp_override(material=material):
-            bpy.ops.script.execute_preset(filepath=findF3DPresetPath(preset), menu_idname="MATERIAL_MT_f3d_presets")
-        rendermode_preset_to_advanced(material)
-        material.f3d_update_flag = False
+        material_apply_preset(material, findF3DPresetPath(preset))
+
+
+def material_apply_preset(material, filepath):
+    material.f3d_update_flag = True
+    with bpy.context.temp_override(material=material):
+        bpy.ops.script.execute_preset(filepath=filepath, menu_idname="MATERIAL_MT_f3d_presets")
+
+    # Since the material preset is executed under f3d_update_flag,
+    # it setting the rendermode presets does not propagate to the individual
+    # rendermode values.
+    # So manually call the function to propagate the preset.
+    # Also that function will set props, which results in the material preset name
+    # being set to Custom (as if changed by the user).
+    # So save the preset name and restore it after the rendermode propagation.
+    savedPresetName = material.f3d_mat.presetName
+    rendermode_preset_to_advanced(material)
+    material.f3d_mat.presetName = savedPresetName
+
+    material.f3d_update_flag = False
 
 
 def has_f3d_nodes(material: Material):
@@ -2108,7 +2431,6 @@ def has_f3d_nodes(material: Material):
 @persistent
 def load_handler(dummy):
     logger.info("Checking for base F3D material library.")
-
     for lib in bpy.data.libraries:
         lib_path = bpy.path.abspath(lib.filepath)
 
@@ -2130,13 +2452,7 @@ def load_handler(dummy):
             rendermode_preset_to_advanced(mat)
 
 
-bpy.app.handlers.load_post.append(load_handler)
-
-# bpy.context.mode returns the keys here, while the values are required by bpy.ops.object.mode_set
-BLENDER_MODE_TO_MODE_SET = {"PAINT_VERTEX": "VERTEX_PAINT", "EDIT_MESH": "EDIT"}
-get_mode_set_from_context_mode = lambda mode: BLENDER_MODE_TO_MODE_SET.get(mode, "OBJECT")
-
-SCENE_PROPERTIES_VERSION = 1
+SCENE_PROPERTIES_VERSION = 2
 
 
 def createOrUpdateSceneProperties():
@@ -2191,14 +2507,27 @@ def createOrUpdateSceneProperties():
         _nodeFogFar: NodeSocketFloat = tree_interface.new_socket(
             "FogFar", socket_type="NodeSocketFloat", in_out="OUTPUT"
         )
-        _nodeShadeColor: NodeSocketColor = tree_interface.new_socket(
-            "ShadeColor", socket_type="NodeSocketColor", in_out="OUTPUT"
-        )
+
         _nodeAmbientColor: NodeSocketColor = tree_interface.new_socket(
             "AmbientColor", socket_type="NodeSocketColor", in_out="OUTPUT"
         )
-        _nodeLightDirection: NodeSocketVector = tree_interface.new_socket(
-            "LightDirection", socket_type="NodeSocketVector", in_out="OUTPUT"
+        _nodeLight0Color: NodeSocketColor = tree_interface.new_socket(
+            "Light0Color", socket_type="NodeSocketColor", in_out="OUTPUT"
+        )
+        _nodeLight0Dir: NodeSocketVector = tree_interface.new_socket(
+            "Light0Dir", socket_type="NodeSocketVector", in_out="OUTPUT"
+        )
+        _nodeLight0Size: NodeSocketFloat = tree_interface.new_socket(
+            "Light0Size", socket_type="NodeSocketFloat", in_out="OUTPUT"
+        )
+        _nodeLight1Color: NodeSocketColor = tree_interface.new_socket(
+            "Light1Color", socket_type="NodeSocketColor", in_out="OUTPUT"
+        )
+        _nodeLight1Dir: NodeSocketVector = tree_interface.new_socket(
+            "Light1Dir", socket_type="NodeSocketVector", in_out="OUTPUT"
+        )
+        _nodeLight1Size: NodeSocketFloat = tree_interface.new_socket(
+            "Light1Size", socket_type="NodeSocketFloat", in_out="OUTPUT"
         )
 
     else:
@@ -2209,17 +2538,70 @@ def createOrUpdateSceneProperties():
         _nodeBlender_Game_Scale: NodeSocketFloat = new_group.outputs.new("NodeSocketFloat", "Blender_Game_Scale")
         _nodeFogNear: NodeSocketInt = new_group.outputs.new("NodeSocketInt", "FogNear")
         _nodeFogFar: NodeSocketInt = new_group.outputs.new("NodeSocketInt", "FogFar")
-        _nodeShadeColor: NodeSocketColor = new_group.outputs.new("NodeSocketColor", "ShadeColor")
+
         _nodeAmbientColor: NodeSocketColor = new_group.outputs.new("NodeSocketColor", "AmbientColor")
-        _nodeLightDirection: NodeSocketVectorDirection = new_group.outputs.new(
-            "NodeSocketVectorDirection", "LightDirection"
-        )
+        _nodeLight0Color: NodeSocketColor = new_group.outputs.new("NodeSocketColor", "Light0Color")
+        _nodeLight0Dir: NodeSocketVectorDirection = new_group.outputs.new("NodeSocketVectorDirection", "Light0Dir")
+        _nodeLight0Size: NodeSocketInt = new_group.outputs.new("NodeSocketInt", "Light0Size")
+        _nodeLight1Color: NodeSocketColor = new_group.outputs.new("NodeSocketColor", "Light1Color")
+        _nodeLight1Dir: NodeSocketVectorDirection = new_group.outputs.new("NodeSocketVectorDirection", "Light1Dir")
+        _nodeLight1Size: NodeSocketInt = new_group.outputs.new("NodeSocketInt", "Light1Size")
+
+    sceneOutputs: NodeGroupOutput = new_group.nodes["Group Output"]
+
+    if bpy.app.version >= (3, 4, 0):
+        # ShaderNodeAttribute.attribute_type = "VIEW_LAYER" is new in 3.4.0
+        y = 0
+
+        def add_attribute_node(attribute_name_info, attribute_type, output_socket):
+            nonlocal y
+            if isinstance(attribute_name_info, tuple):
+                # the ShaderNodeAttribute can't access vector elements,
+                # so we target the vector instead and use a ShaderNodeSeparateXYZ to get the specific value
+                attribute_name, index = attribute_name_info
+            else:
+                attribute_name = attribute_name_info
+                index = None
+            attributeNode = new_group.nodes.new("ShaderNodeAttribute")
+            attributeNode: bpy.types.ShaderNodeAttribute
+            attributeNode.attribute_type = "VIEW_LAYER"
+            attributeNode.attribute_name = attribute_name
+            attributeNode.hide = True
+            attributeNode.location = (-500, y)
+            y -= 30
+            if index is not None:
+                attribute_type = "Vector"
+                separateNode = new_group.nodes.new("ShaderNodeSeparateXYZ")
+                separateNode.hide = True
+                separateNode.location = (-400, y)
+                y -= 30
+                new_group.links.new(separateNode.inputs[0], attributeNode.outputs["Vector"])
+                new_group.links.new(sceneOutputs.inputs[output_socket], separateNode.outputs[index])
+            else:
+                if attribute_type == "Fac":
+                    # The socket name changed across Blender versions, but not the order.
+                    # Just use the index
+                    attribute_type = 2
+                new_group.links.new(sceneOutputs.inputs[output_socket], attributeNode.outputs[attribute_type])
+
+        add_attribute_node("fast64.renderSettings.enableFogPreview", "Fac", "FogEnable")
+        add_attribute_node("fast64.renderSettings.fogPreviewColor", "Color", "FogColor")
+        add_attribute_node(("fast64.renderSettings.clippingPlanes", 0), "Fac", "F3D_NearClip")
+        add_attribute_node(("fast64.renderSettings.clippingPlanes", 1), "Fac", "F3D_FarClip")
+        add_attribute_node(("fast64.renderSettings.fogPreviewPosition", 0), "Fac", "FogNear")
+        add_attribute_node(("fast64.renderSettings.fogPreviewPosition", 1), "Fac", "FogFar")
+        add_attribute_node("fast64.renderSettings.ambientColor", "Color", "AmbientColor")
+        add_attribute_node("fast64.renderSettings.light0Color", "Color", "Light0Color")
+        add_attribute_node("fast64.renderSettings.light0Direction", "Vector", "Light0Dir")
+        add_attribute_node("fast64.renderSettings.light0SpecSize", "Fac", "Light0Size")
+        add_attribute_node("fast64.renderSettings.light1Color", "Color", "Light1Color")
+        add_attribute_node("fast64.renderSettings.light1Direction", "Vector", "Light1Dir")
+        add_attribute_node("fast64.renderSettings.light1SpecSize", "Fac", "Light1Size")
 
     # Set outputs from render settings
-    sceneOutputs: NodeGroupOutput = new_group.nodes["Group Output"]
     renderSettings: "Fast64RenderSettings_Properties" = bpy.context.scene.fast64.renderSettings
 
-    update_scene_props_from_render_settings(bpy.context, sceneOutputs, renderSettings)
+    update_scene_props_from_render_settings(sceneOutputs, renderSettings)
 
 
 def createScenePropertiesForMaterial(material: Material):
@@ -2231,22 +2613,29 @@ def createScenePropertiesForMaterial(material: Material):
     # create a new group node to hold the tree
     scene_props = node_tree.nodes.new(type="ShaderNodeGroup")
     scene_props.name = "SceneProperties"
-    scene_props.location = (-420, -360)
+    scene_props.location = (-320, -23)
     scene_props.node_tree = bpy.data.node_groups["SceneProperties"]
-    # link the new node to correct socket
+
+    # Fog links to reroutes and the CalcFog block
     node_tree.links.new(scene_props.outputs["FogEnable"], node_tree.nodes["FogEnable"].inputs[0])
     node_tree.links.new(scene_props.outputs["FogColor"], node_tree.nodes["FogColor"].inputs[0])
-    node_tree.links.new(scene_props.outputs["FogNear"], node_tree.nodes["CalcFog"].inputs["FogNear"])
-    node_tree.links.new(scene_props.outputs["FogFar"], node_tree.nodes["CalcFog"].inputs["FogFar"])
+    node_tree.links.new(scene_props.outputs["F3D_NearClip"], node_tree.nodes["CalcFog"].inputs["F3D_NearClip"])
+    node_tree.links.new(scene_props.outputs["F3D_FarClip"], node_tree.nodes["CalcFog"].inputs["F3D_FarClip"])
     node_tree.links.new(
         scene_props.outputs["Blender_Game_Scale"], node_tree.nodes["CalcFog"].inputs["Blender_Game_Scale"]
     )
-    node_tree.links.new(scene_props.outputs["F3D_NearClip"], node_tree.nodes["CalcFog"].inputs["F3D_NearClip"])
-    node_tree.links.new(scene_props.outputs["F3D_FarClip"], node_tree.nodes["CalcFog"].inputs["F3D_FarClip"])
+    node_tree.links.new(scene_props.outputs["FogNear"], node_tree.nodes["CalcFog"].inputs["FogNear"])
+    node_tree.links.new(scene_props.outputs["FogFar"], node_tree.nodes["CalcFog"].inputs["FogFar"])
 
-    node_tree.links.new(scene_props.outputs["ShadeColor"], node_tree.nodes["ShadeColor"].inputs[0])
+    # Lighting links to reroutes. The colors are connected to other reroutes for update_light_colors,
+    # the others go directly to the Shade Color block.
     node_tree.links.new(scene_props.outputs["AmbientColor"], node_tree.nodes["AmbientColor"].inputs[0])
-    node_tree.links.new(scene_props.outputs["LightDirection"], node_tree.nodes["LightDirection"].inputs[0])
+    node_tree.links.new(scene_props.outputs["Light0Color"], node_tree.nodes["Light0Color"].inputs[0])
+    node_tree.links.new(scene_props.outputs["Light0Dir"], node_tree.nodes["Light0Dir"].inputs[0])
+    node_tree.links.new(scene_props.outputs["Light0Size"], node_tree.nodes["Light0Size"].inputs[0])
+    node_tree.links.new(scene_props.outputs["Light1Color"], node_tree.nodes["Light1Color"].inputs[0])
+    node_tree.links.new(scene_props.outputs["Light1Dir"], node_tree.nodes["Light1Dir"].inputs[0])
+    node_tree.links.new(scene_props.outputs["Light1Size"], node_tree.nodes["Light1Size"].inputs[0])
 
 
 def link_f3d_material_library():
@@ -2275,6 +2664,15 @@ def link_f3d_material_library():
     # TODO: Figure out a better way to save the user's old mode
     if prevMode != "OBJECT":
         bpy.ops.object.mode_set(mode=get_mode_set_from_context_mode(prevMode))
+
+
+def get_f3d_node_tree() -> bpy.types.NodeTree:
+    try:
+        link_f3d_material_library()
+        mat = bpy.data.materials["fast64_f3d_material_library_beefwashere"]
+        return mat.node_tree.copy()
+    finally:
+        bpy.data.materials.remove(mat)
 
 
 def shouldConvOrCreateColorAttribute(mesh: Mesh, attr_name="Col"):
@@ -2325,6 +2723,20 @@ def addColorAttributesToModel(obj: Object):
         bpy.ops.object.mode_set(mode=get_mode_set_from_context_mode(prevMode))
 
 
+def add_f3d_mat_to_obj(obj: bpy.types.Object, material, index=None):
+    # add material to object
+    if obj is not None:
+        addColorAttributesToModel(obj)
+        if index is None:
+            obj.data.materials.append(material)
+            if bpy.context.object is not None:
+                bpy.context.object.active_material_index = len(obj.material_slots) - 1
+        else:
+            obj.material_slots[index].material = material
+            if bpy.context.object is not None:
+                bpy.context.object.active_material_index = index
+
+
 def createF3DMat(obj: Object | None, preset="Shaded Solid", index=None):
     # link all node_groups + material from addon's data .blend
     link_f3d_material_library()
@@ -2339,20 +2751,10 @@ def createF3DMat(obj: Object | None, preset="Shaded Solid", index=None):
 
     createScenePropertiesForMaterial(material)
 
-    # add material to object
-    if obj is not None:
-        addColorAttributesToModel(obj)
-        if index is None:
-            obj.data.materials.append(material)
-            if bpy.context.object is not None:
-                bpy.context.object.active_material_index = len(obj.material_slots) - 1
-        else:
-            obj.material_slots[index].material = material
-            if bpy.context.object is not None:
-                bpy.context.object.active_material_index = index
+    add_f3d_mat_to_obj(obj, material, index)
 
     material.is_f3d = True
-    material.mat_ver = 5
+    material.mat_ver = F3D_MAT_CUR_VERSION
 
     update_preset_manual_v4(material, preset)
 
@@ -2367,6 +2769,94 @@ def reloadDefaultF3DPresets():
     for material in bpy.data.materials:
         if material.f3d_mat.presetName in presetNameToFilename:
             update_preset_manual_v4(material, presetNameToFilename[material.f3d_mat.presetName])
+
+
+def check_or_ask_color_management(context: Context):
+    scene = context.scene
+    fast64_props: "Fast64_Properties" = scene.fast64
+    fast64settings_props: "Fast64Settings_Properties" = fast64_props.settings
+    view_settings = scene.view_settings
+    # Check if color management settings are correct
+    if not fast64settings_props.dont_ask_color_management and (
+        scene.display_settings.display_device != "sRGB"
+        or view_settings.view_transform != "Standard"
+        or view_settings.look != "None"
+        or view_settings.exposure != 0.0
+        or view_settings.gamma != 1.0
+    ):
+        bpy.ops.dialog.fast64_update_color_management("INVOKE_DEFAULT")
+
+
+class UpdateColorManagementPopup(Operator):
+    bl_label = "Update Color Management"
+    bl_idname = "dialog.fast64_update_color_management"
+    bl_description = "Update color management settings to help material preview accuracy"
+    bl_options = {"UNDO"}
+
+    already_invoked = False  # HACK: used to prevent multiple dialogs from popping up
+
+    def invoke(self, context: Context, event: Event):
+        if UpdateColorManagementPopup.already_invoked:
+            return {"FINISHED"}
+        UpdateColorManagementPopup.already_invoked = True
+        return context.window_manager.invoke_props_dialog(self, width=400)
+
+    def draw(self, context: Context):
+        col = self.layout.column()
+        multilineLabel(
+            col,
+            (
+                (
+                    f'The color management settings for the current scene "{context.scene.name}"\n'
+                    # use is_library_indirect to not count the scene from f3d_material_library.blend and other "external" scenes
+                    if len([_s for _s in bpy.data.scenes if not _s.is_library_indirect]) >= 2
+                    else "The color management settings\n"
+                )
+                + "will cause inaccurate preview compared to N64.\n"
+                + "Would you like to update it?"
+            ),
+            icon="INFO",
+        )
+        fast64_props: "Fast64_Properties" = context.scene.fast64
+        fast64settings_props: "Fast64Settings_Properties" = fast64_props.settings
+        col.prop(fast64settings_props, "dont_ask_color_management", text="Don't ask again")
+
+    def cancel(self, context: Context):
+        UpdateColorManagementPopup.already_invoked = False
+
+    def execute(self, context):
+        try:
+            scene = context.scene
+            scene.display_settings.display_device = "sRGB"
+            scene.view_settings.view_transform = "Standard"
+            scene.view_settings.look = "None"
+            scene.view_settings.exposure = 0.0
+            scene.view_settings.gamma = 1.0
+            self.report({"INFO"}, "Updated color management settings.")
+            return {"FINISHED"}
+        except Exception as exc:
+            raisePluginError(self, exc)
+            return {"CANCELLED"}
+        finally:
+            UpdateColorManagementPopup.already_invoked = False
+
+
+class RecreateF3DNodes(Operator):
+    bl_idname = "material.recreate_f3d_nodes"
+    bl_label = "Recreate F3D Shader Nodes"
+    bl_options = {"REGISTER", "UNDO", "PRESET"}
+    bl_description = "Recreates the node tree for f3d materials, use if material preview is broken."
+
+    def execute(self, context):
+        material = context.material
+        if material is None:
+            self.report({"ERROR"}, "No active material.")
+        else:
+            node_tree_copy(get_f3d_node_tree(), material.node_tree)
+            createScenePropertiesForMaterial(material)
+            update_all_node_values(material, context)
+            self.report({"INFO"}, "Success!")
+        return {"FINISHED"}
 
 
 class CreateFast3DMaterial(Operator):
@@ -2414,7 +2904,7 @@ def update_tex_field_prop(self: Property, context: Context):
 
         prop_path = self.path_from_id()
         tex_property, tex_index = get_tex_prop_from_path(material, prop_path)
-        tex_size = tex_property.get_tex_size()
+        tex_size = tex_property.tex_size
 
         if tex_size[0] > 0 and tex_size[1] > 0:
             update_tex_values_field(material, tex_property, tex_size, tex_index)
@@ -2429,11 +2919,9 @@ def toggle_auto_prop(self, context: Context):
         prop_path = self.path_from_id()
         tex_property, tex_index = get_tex_prop_from_path(material, prop_path)
         if tex_property.autoprop:
-            tex_size = tuple([s for s in tex_property.get_tex_size()])
-
-            setAutoProp(tex_property.S, tex_size[0])
-            setAutoProp(tex_property.T, tex_size[1])
-            update_tex_values_field(material, tex_property, tex_size, tex_index)
+            tex_size = tuple([s for s in tex_property.tex_size])
+            if tex_size[0] > 0 and tex_size[1] > 0:
+                update_tex_values_field(material, tex_property, tex_size, tex_index)
 
         set_texture_settings_node(material)
 
@@ -2473,8 +2961,14 @@ class TextureFieldProperty(PropertyGroup):
         update=update_tex_field_prop,
     )
 
+    def to_dict(self, autoprop=False):
+        return prop_group_to_json(self, ["low", "high", "mask", "shift"] if autoprop else None)
+
+    def from_dict(self, data: dict):
+        json_to_prop_group(self, data)
+
     def key(self):
-        return (self.clamp, self.mirror, round(self.low * 4), round(self.high * 4), self.mask, self.shift)
+        return frozenset(self.to_dict().items())
 
 
 class SetTileSizeScrollProperty(PropertyGroup):
@@ -2482,8 +2976,14 @@ class SetTileSizeScrollProperty(PropertyGroup):
     t: bpy.props.IntProperty(min=-4095, max=4095, default=0)
     interval: bpy.props.IntProperty(min=1, soft_max=1000, default=1)
 
+    def to_dict(self):
+        return prop_group_to_json(self)
+
+    def from_dict(self, data: dict):
+        json_to_prop_group(self, data)
+
     def key(self):
-        return (self.s, self.t, self.interval)
+        return frozenset(self.to_dict().items())
 
 
 class TextureProperty(PropertyGroup):
@@ -2533,6 +3033,10 @@ class TextureProperty(PropertyGroup):
         min=1,
         default=16,
     )
+    extern_refs: bpy.props.BoolProperty(
+        name="Extern Texture Reference",
+        description="Adds externs to the exported source, useful if the texture or palette reference is a symbol.",
+    )
 
     menu: bpy.props.BoolProperty()
     tex_set: bpy.props.BoolProperty(
@@ -2546,32 +3050,98 @@ class TextureProperty(PropertyGroup):
     )
     tile_scroll: bpy.props.PointerProperty(type=SetTileSizeScrollProperty)
 
-    def get_tex_size(self) -> list[int]:
+    @property
+    def is_ci(self):
+        self.tex_format: str
+        return self.tex_format.startswith("CI")
+
+    @property
+    def is_set(self):
+        return self.tex_set and (self.use_tex_reference or self.tex is not None)
+
+    @property
+    def tlut_mode(self):
+        return f"G_TT_{self.ci_format if self.is_ci else 'NONE'}"
+
+    @property
+    def tex_size(self) -> list[int]:
         if self.tex or self.use_tex_reference:
             if self.tex is not None:
-                return self.tex.size
+                return list(self.tex.size)
             else:
-                return self.tex_reference_size
+                return list(self.tex_reference_size)
         return [0, 0]
 
+    @property
+    def word_usage(self):
+        return getTmemWordUsage(self.tex_format, *self.tex_size)
+
+    @property
+    def format_type(self):
+        return texFormatOf[self.tex_format][len("G_IM_FMT_") :]
+
+    @property
+    def format_size(self):
+        return bitSizeDict[texBitSizeF3D[self.tex_format]]
+
+    def format_to_dict(self):
+        data = {"texture": self.format_type, "size": self.format_size}
+        if self.tex_format.startswith("CI"):
+            data["palette"] = self.ci_format
+        return data
+
+    def format_from_dict(self, data: dict):
+        self.tex_format = data.get("texture", self.format_type) + str(data.get("size", self.format_size))
+        self.ci_format = data.get("palette", self.ci_format)
+
+    def reference_to_dict(self):
+        data = {"texture": self.tex_reference, "size": list(self.tex_reference_size)}
+        if self.is_ci:
+            data["palette"], data["paletteCount"] = self.pal_reference, self.pal_reference_size
+        return data
+
+    def reference_from_dict(self, data: dict):
+        self.tex_reference = data.get("texture", self.tex_reference)
+        self.tex_reference_size = data.get("size", self.tex_reference_size)
+        self.pal_reference = data.get("palette", self.pal_reference)
+        self.pal_reference_size = data.get("paletteCount", self.pal_reference_size)
+
+    def to_dict(self):
+        """Does not include actual texture and tile scroll"""
+        data = {
+            "set": self.tex_set,
+            "format": self.format_to_dict(),
+            "fields": (self.S.to_dict(self.autoprop), self.T.to_dict(self.autoprop)),
+        }
+        if self.use_tex_reference:
+            data["reference"] = self.reference_to_dict()
+        return data
+
+    def from_dict(self, data: dict):
+        """Does not include actual texture and tile scroll"""
+        self.tex_set = data.get("set", self.tex_set)
+        self.format_from_dict(data.get("format", {}))
+
+        fields = data.get("fields", [])
+        self.S.from_dict(fields[0] if len(fields) >= 1 else {})
+        self.T.from_dict(fields[1] if len(fields) >= 2 else {})
+        self.autoprop = not any(
+            advanced_prop in field for field in fields for advanced_prop in {"low", "high", "mask", "shift"}
+        )
+
+        self.use_tex_reference = "reference" in data
+        if self.use_tex_reference:
+            self.reference_from_dict(data["reference"])
+
     def key(self):
-        texSet = self.tex_set
-        isCI = self.tex_format == "CI8" or self.tex_format == "CI4"
-        useRef = self.use_tex_reference
         return (
-            self.tex_set,
-            self.tex if texSet else None,
-            self.tex_format if texSet else None,
-            self.ci_format if texSet and isCI else None,
-            self.S.key() if texSet else None,
-            self.T.key() if texSet else None,
-            self.autoprop if texSet else None,
-            self.tile_scroll.key() if texSet else None,
-            self.use_tex_reference if texSet else None,
-            self.tex_reference if texSet and useRef else None,
-            self.tex_reference_size if texSet and useRef else None,
-            self.pal_reference if texSet and useRef and isCI else None,
-            self.pal_reference_size if texSet and useRef and isCI else None,
+            (
+                self.tex if self.tex_set else None,
+                str(self.to_dict()),
+                self.tile_scroll.key(),
+            )
+            if self.tex_set
+            else None
         )
 
 
@@ -2607,6 +3177,7 @@ def ui_image(
     textureProp: TextureProperty,
     name: str,
     showCheckBox: bool,
+    hide_lowhigh=False,
 ):
     inputGroup = layout.box().column()
 
@@ -2626,13 +3197,21 @@ def ui_image(
 
         prop_input.prop(textureProp, "use_tex_reference")
         if textureProp.use_tex_reference:
+            flipbook = getattr(material.flipbookGroup, "flipbook" + texIndex)
+
+            if (len(textureProp.tex_reference) > 0 and not textureProp.tex_reference.lower().startswith("0x")) or (
+                not flipbook.enable
+                and len(textureProp.pal_reference) > 0
+                and not textureProp.pal_reference.lower().startswith("0x")
+            ):
+                prop_input.prop(textureProp, "extern_refs")
+
             prop_split(prop_input, textureProp, "tex_reference", "Texture Reference")
             prop_split(prop_input, textureProp, "tex_reference_size", "Texture Size")
-            if textureProp.tex_format[:2] == "CI":
-                flipbook = getattr(material.flipbookGroup, "flipbook" + texIndex)
-                if flipbook is None or not flipbook.enable:
-                    prop_split(prop_input, textureProp, "pal_reference", "Palette Reference")
-                    prop_split(prop_input, textureProp, "pal_reference_size", "Palette Size")
+
+            if textureProp.tex_format[:2] == "CI" and not flipbook.enable:
+                prop_split(prop_input, textureProp, "pal_reference", "Palette Reference")
+                prop_split(prop_input, textureProp, "pal_reference_size", "Palette Size")
 
         else:
             prop_input.template_ID(
@@ -2654,8 +3233,7 @@ def ui_image(
             availTmem = 512
             if textureProp.tex_format[:2] == "CI":
                 availTmem /= 2
-            useDict = all_combiner_uses(material.f3d_mat)
-            if useDict["Texture 0"] and useDict["Texture 1"]:
+            if material.f3d_mat.is_multi_tex:
                 availTmem /= 2
             isLarge = getTmemWordUsage(textureProp.tex_format, width, height) > availTmem
         else:
@@ -2713,7 +3291,8 @@ def ui_image(
                 shift = prop_input.row()
                 shift.prop(textureProp.S, "shift", text="Shift S")
                 shift.prop(textureProp.T, "shift", text="Shift T")
-
+                if hide_lowhigh:
+                    return
                 low = prop_input.row()
                 low.prop(textureProp.S, "low", text="S Low")
                 low.prop(textureProp.T, "low", text="T Low")
@@ -2788,17 +3367,37 @@ class CombinerProperty(PropertyGroup):
         update=update_combiner_connections_and_preset,
     )
 
+    def to_dict(self):
+        return {
+            "color": [
+                self.A,
+                self.B,
+                self.C,
+                self.D,
+            ],
+            "alpha": [
+                self.A_alpha,
+                self.B_alpha,
+                self.C_alpha,
+                self.D_alpha,
+            ],
+        }
+
+    def from_dict(self, data: dict):
+        default = self.to_dict()
+        color = data.get("color", default["color"])
+        alpha = data.get("alpha", default["alpha"])
+        self.A = color[0]
+        self.B = color[1]
+        self.C = color[2]
+        self.D = color[3]
+        self.A_alpha = alpha[0]
+        self.B_alpha = alpha[1]
+        self.C_alpha = alpha[2]
+        self.D_alpha = alpha[3]
+
     def key(self):
-        return (
-            self.A,
-            self.B,
-            self.C,
-            self.D,
-            self.A_alpha,
-            self.B_alpha,
-            self.C_alpha,
-            self.D_alpha,
-        )
+        return frozenset(self.to_dict().items())
 
 
 class ProceduralAnimProperty(PropertyGroup):
@@ -2811,18 +3410,16 @@ class ProceduralAnimProperty(PropertyGroup):
     animate: bpy.props.BoolProperty()
     animType: bpy.props.EnumProperty(name="Type", items=enumTexScroll)
 
+    def to_dict(self):
+        if not self.animate:
+            return None
+        return prop_group_to_json(self, ["animate"])
+
+    def from_dict(self, data: dict):
+        json_to_prop_group(self, data, ["animate"])
+
     def key(self):
-        anim = self.animate
-        return (
-            self.animate,
-            round(self.speed, 4) if anim else None,
-            round(self.amplitude, 4) if anim else None,
-            round(self.frequency, 4) if anim else None,
-            round(self.spaceFrequency, 4) if anim else None,
-            round(self.offset, 4) if anim else None,
-            round(self.noiseAmplitude, 4) if anim else None,
-            self.animType if anim else None,
-        )
+        return frozenset(self.to_dict().items())
 
 
 class ProcAnimVectorProperty(PropertyGroup):
@@ -2833,15 +3430,14 @@ class ProcAnimVectorProperty(PropertyGroup):
     angularSpeed: bpy.props.FloatProperty(default=1, name="Angular Speed")
     menu: bpy.props.BoolProperty()
 
+    def to_dict(self):
+        return prop_group_to_json(self)
+
+    def from_dict(self, data: dict):
+        json_to_prop_group(self, data)
+
     def key(self):
-        return (
-            self.x.key(),
-            self.y.key(),
-            self.z.key(),
-            round(self.pivot[0], 4),
-            round(self.pivot[1], 4),
-            round(self.angularSpeed, 4),
-        )
+        return frozenset(self.to_dict().items())
 
 
 class PrimDepthSettings(PropertyGroup):
@@ -2871,20 +3467,26 @@ class PrimDepthSettings(PropertyGroup):
         ),
     )
 
+    def to_dict(self):
+        return prop_group_to_json(self)
+
+    def from_dict(self, data: dict):
+        json_to_prop_group(self, data)
+
     def key(self):
-        return (self.z, self.dz)
+        return frozenset(self.to_dict().items())
 
 
 class RDPSettings(PropertyGroup):
     g_zbuffer: bpy.props.BoolProperty(
         name="Z Buffer",
-        default=True,
+        default=False,
         update=update_node_values_with_preset,
         description="Enables calculation of Z value for primitives. Disable if not reading or writing Z-Buffer in the blender",
     )
     g_shade: bpy.props.BoolProperty(
         name="Shading",
-        default=True,
+        default=False,
         update=update_node_values_with_preset,
         description="Computes shade coordinates for primitives. Disable if not using lighting, vertex colors or fog",
     )
@@ -2916,7 +3518,7 @@ class RDPSettings(PropertyGroup):
     # v1/2 difference
     g_cull_back: bpy.props.BoolProperty(
         name="Cull Back",
-        default=True,
+        default=False,
         update=update_node_values_with_preset,
         description="Disables drawing of back faces",
     )
@@ -2958,7 +3560,7 @@ class RDPSettings(PropertyGroup):
     )
     g_lighting: bpy.props.BoolProperty(
         name="Lighting",
-        default=True,
+        default=False,
         update=update_node_values_with_preset,
         description="Enables calculating shade color using lights. Turn off for vertex colors as shade color",
     )
@@ -2982,13 +3584,13 @@ class RDPSettings(PropertyGroup):
     )
     g_shade_smooth: bpy.props.BoolProperty(
         name="Smooth Shading",
-        default=True,
+        default=False,
         update=update_node_values_with_preset,
         description="Shades primitive smoothly using interpolation between shade values for each vertex (Gouraud shading)",
     )
     g_clipping: bpy.props.BoolProperty(
         name="Clipping",
-        default=False,
+        default=True,
         update=update_node_values_with_preset,
         description="F3DEX1/LX only, exact function unknown",
     )
@@ -2998,7 +3600,7 @@ class RDPSettings(PropertyGroup):
     g_mdsft_alpha_dither: bpy.props.EnumProperty(
         name="Alpha Dither",
         items=enumAlphaDither,
-        default="G_AD_NOISE",
+        default="G_AD_DISABLE",
         update=update_node_values_with_preset,
         description="Applies your choice dithering type to output framebuffer alpha. Dithering is used to convert high precision source colors into lower precision framebuffer values",
     )
@@ -3020,14 +3622,14 @@ class RDPSettings(PropertyGroup):
     g_mdsft_textconv: bpy.props.EnumProperty(
         name="Texture Convert",
         items=enumTextConv,
-        default="G_TC_FILT",
+        default="G_TC_CONV",
         update=update_node_values_with_preset,
         description="Sets the function of the texture convert unit, to do texture filtering, YUV to RGB conversion, or both",
     )
     g_mdsft_text_filt: bpy.props.EnumProperty(
         name="Texture Filter",
         items=enumTextFilt,
-        default="G_TF_BILERP",
+        default="G_TF_POINT",
         update=update_node_values_without_preset,
         description="Applies your choice of filtering to texels",
     )
@@ -3061,7 +3663,7 @@ class RDPSettings(PropertyGroup):
     g_mdsft_textpersp: bpy.props.EnumProperty(
         name="Texture Perspective Correction",
         items=enumTextPersp,
-        default="G_TP_PERSP",
+        default="G_TP_NONE",
         update=update_node_values_with_preset,
         description="Turns on/off texture perspective correction",
     )
@@ -3083,7 +3685,7 @@ class RDPSettings(PropertyGroup):
     g_mdsft_pipeline: bpy.props.EnumProperty(
         name="Pipeline Span Buffer Coherency",
         items=enumPipelineMode,
-        default="G_PM_1PRIMITIVE",
+        default="G_PM_NPRIMITIVE",
         update=update_node_values_with_preset,
         description="Changes primitive rasterization timing by adding syncs after tri draws. Vanilla SM64 has synchronization issues which could cause a crash if not using 1 prim. For any modern SM64 hacking project or other game N-prim should always be used",
     )
@@ -3113,7 +3715,7 @@ class RDPSettings(PropertyGroup):
     clip_ratio: bpy.props.IntProperty(
         default=1,
         min=1,
-        max=2**15 - 1,
+        max=6,
         update=update_node_values_with_preset,
     )
 
@@ -3220,44 +3822,248 @@ class RDPSettings(PropertyGroup):
         update=update_node_values_with_preset,
     )
 
+    @property
+    def using_fog(self):
+        return self.g_fog or self.does_blender_use_input("G_BL_CLR_FOG") or self.does_blender_use_input("G_BL_A_FOG")
+
+    @property
+    def blend_color_inputs(self):
+        yield from (getattr(self, f"blend_{val}") for val in ("p1", "p2", "m1", "m2"))
+
+    @property
+    def blend_alpha_inputs(self):
+        yield from (getattr(self, f"blend_{val}") for val in ("a1", "a2", "b1", "b2"))
+
+    @property
+    def blend_inputs(self):
+        yield from self.blend_color_inputs
+        yield from self.blend_alpha_inputs
+
+    def has_prop_in_ucode(self, prop: str) -> bool:
+        return prop in geo_modes_in_ucode(bpy.context.scene.f3d_type).values()
+
+    def is_geo_mode_on(self, prop: str) -> bool:
+        return getattr(self, prop) if self.has_prop_in_ucode(prop) else False
+
+    def does_blender_use_input(self, setting: str) -> bool:
+        return any(input == setting for input in self.blend_inputs)
+
+    def attributes_to_dict(self, info: dict, remove_prefix=False):
+        data = {}
+        for args in info:
+            key, attr, default = args[:3]
+            value = getattr(self, attr)
+            if value != default:
+                if remove_prefix and len(args) == 4:
+                    assert len(args) == 4
+                    value: str = value.removeprefix(args[3])
+                data[key] = value
+        return data
+
+    def attributes_from_dict(self, data: dict, info: dict):
+        for args in info:
+            key, attr, default = args[:3]
+            value = data.get(key, default)
+            if len(args) == 4:
+                value = add_prefix(value, args[3])
+            setattr(self, attr, value)
+
+    geo_mode_attributes = {**F3D_GEO_MODES, **F3DLX_GEO_MODES, **F3DEX3_GEO_MODES}
+
+    def geo_mode_dict_to_dict(self, modes: dict):
+        data = {}
+        for key, attr in modes.items():
+            if getattr(self, attr):
+                data[key] = True
+        return data
+
+    def geo_mode_dict_from_dict(self, data: dict, modes: dict):
+        for key, attr in modes.items():
+            setattr(self, attr, data.get(key, False))
+
+    def f3d_geo_mode_to_dict(self):
+        return self.geo_mode_dict_to_dict(F3D_GEO_MODES)
+
+    def f3d_geo_mode_from_dict(self, data: dict):
+        self.geo_mode_dict_from_dict(data, F3D_GEO_MODES)
+
+    def f3dlx_geo_mode_to_dict(self):
+        return self.geo_mode_dict_to_dict(F3DLX_GEO_MODES)
+
+    def f3dex1_geo_mode_from_dict(self, data: dict):
+        self.geo_mode_dict_from_dict(data, F3DLX_GEO_MODES)
+
+    def f3dex3_geo_mode_to_dict(self):
+        return self.geo_mode_dict_to_dict(F3DEX3_GEO_MODES)
+
+    def f3dex3_geo_mode_from_dict(self, data: dict):
+        self.geo_mode_dict_from_dict(data, F3DEX3_GEO_MODES)
+
+    def geo_mode_to_dict(self):
+        return self.geo_mode_dict_to_dict(self.geo_mode_attributes)
+
+    def geo_mode_from_dict(self, data: dict):
+        for key, attr in self.geo_mode_attributes.items():
+            setattr(self, attr, data.get(key, False))
+
+    other_mode_h_attributes = [
+        ("alphaDither", "g_mdsft_alpha_dither", "G_AD_DISABLE", "G_AD_"),
+        ("colorDither", "g_mdsft_rgb_dither", "G_CD_MAGICSQ", "G_CD_"),
+        ("chromaKey", "g_mdsft_combkey", "G_CK_NONE", "G_CK_"),
+        ("textureConvert", "g_mdsft_textconv", "G_TC_CONV", "G_TC_"),
+        ("textureFilter", "g_mdsft_text_filt", "G_TF_POINT", "G_TF_"),
+        ("lutFormat", "g_mdsft_textlut", "G_TT_NONE", "G_TT_"),
+        ("textureLoD", "g_mdsft_textlod", "G_TL_TILE", "G_TL_"),
+        ("textureDetail", "g_mdsft_textdetail", "G_TD_CLAMP", "G_TD_"),
+        ("perspectiveCorrection", "g_mdsft_textpersp", "G_TP_NONE", "G_TP_"),
+        ("cycleType", "g_mdsft_cycletype", "G_CYC_1CYCLE", "G_CYC_"),
+        ("pipelineMode", "g_mdsft_pipeline", "G_PM_NPRIMITIVE", "G_PM_"),
+    ]
+
+    def other_mode_h_to_dict(self, remove_prefix=False, lut_format=None):
+        data = self.attributes_to_dict(self.other_mode_h_attributes, remove_prefix)
+        if lut_format is not None and lut_format != "G_TT_NONE":
+            data["lutFormat"] = lut_format[len("G_TT_") :] if remove_prefix else lut_format
+        return data
+
+    def other_mode_h_from_dict(self, data: dict):
+        self.attributes_from_dict(data, self.other_mode_h_attributes)
+
+    other_mode_l_attributes = [
+        ("alphaCompare", "g_mdsft_alpha_compare", "G_AC_NONE", "G_AC_"),
+        ("zSourceSelection", "g_mdsft_zsrcsel", "G_ZS_PIXEL", "G_ZS_"),
+    ]
+
+    rendermode_flag_attributes = [
+        ("aa", "aa_en", False),
+        ("zTest", "z_cmp", False),
+        ("zWrite", "z_upd", False),
+        ("colorOnCvg", "clr_on_cvg", False),
+        ("alphaOnCvg", "alpha_cvg_sel", False),
+        ("mulCvgXAlpha", "cvg_x_alpha", False),
+        ("forceBlend", "force_bl", False),
+        ("readFB", "im_rd", False),
+        ("cvgDst", "cvg_dst", "CVG_DST_CLAMP", "CVG_DST_"),
+        ("zMode", "zmode", "ZMODE_OPA", "ZMODE_"),
+    ]
+
+    def other_mode_l_to_dict(self, remove_prefix=False):
+        data = self.attributes_to_dict(self.other_mode_l_attributes, remove_prefix)
+        if self.g_mdsft_zsrcsel == "G_ZS_PRIM":
+            data["primDepth"] = self.prim_depth.to_dict()
+        if self.set_rendermode:
+            two_cycle = self.g_mdsft_cycletype == "G_CYC_2CYCLE"
+            if self.rendermode_advanced_enabled:
+                blender_data = []
+                for i in range(1, 3 if two_cycle else 2):
+                    colors = [getattr(self, c_attr) for c_attr in (f"blend_p{i}", f"blend_m{i}")]
+                    alphas = [getattr(self, a_attr) for a_attr in (f"blend_a{i}", f"blend_b{i}")]
+                    if remove_prefix:
+                        colors = [color.removeprefix("G_BL_CLR_") for color in colors]
+                        alphas = [alpha.removeprefix("G_BL_") for alpha in alphas]
+                    blender_data.append({"color": colors, "alpha": alphas})
+                data["renderMode"] = {
+                    "flags": self.attributes_to_dict(self.rendermode_flag_attributes, remove_prefix),
+                    "blender": blender_data,
+                }
+            else:
+                presets = [self.rendermode_preset_cycle_1]
+                if two_cycle:
+                    presets.append(self.rendermode_preset_cycle_2)
+                if remove_prefix:
+                    presets = [preset.removeprefix("G_RM_") for preset in presets]
+                data["renderMode"] = {"presets": presets}
+
+        return data
+
+    def other_mode_l_from_dict(self, data: dict):
+        self.attributes_from_dict(data, self.other_mode_l_attributes)
+
+        render_mode = data.get("renderMode", {})
+        blender = render_mode.get("blender", [])
+        flags = render_mode.get("flags", {})
+        self.set_rendermode = bool(render_mode)
+        self.rendermode_advanced_enabled = bool(blender or flags)
+
+        presets = render_mode.get("presets", [])
+        if len(presets) >= 1:
+            self.rendermode_preset_cycle_1 = add_prefix(presets[0], "G_RM_")
+        if len(presets) >= 2:
+            self.rendermode_preset_cycle_2 = add_prefix(presets[1], "G_RM_")
+
+        self.attributes_from_dict(flags, self.rendermode_flag_attributes)
+
+        blender = blender[:2] if len(blender) > 1 else blender * 2
+        for i, cycle in enumerate(blender):
+            num = str(i + 1)
+            c_attrs, a_attrs = (f"blend_p{num}", f"blend_m{num}"), (f"blend_a{num}", f"blend_b{num}")
+            colors = cycle.get("color", [getattr(self, c_attrs[0]), getattr(self, c_attrs[1])])
+            alphas = cycle.get("alpha", [getattr(self, a_attrs[0]), getattr(self, a_attrs[1])])
+
+            # Add back prefix if not there
+            colors = [add_prefix(color, "G_BL_CLR_") for color in colors]
+            alphas = [add_prefix(alpha, "G_BL_") for alpha in alphas]
+            setattr(self, c_attrs[0], colors[0])
+            setattr(self, c_attrs[1], colors[1])
+            setattr(self, a_attrs[0], alphas[0])
+            setattr(self, a_attrs[1], alphas[1])
+
+    def other_to_dict(self):
+        data = {}
+        if self.clip_ratio != 2:
+            data["clipRatio"] = self.clip_ratio
+        if self.g_mdsft_textlod == "G_TL_LOD":
+            data["mipmapCount"] = self.num_textures_mipmapped
+        return data
+
+    def other_from_dict(self, data: dict):
+        self.clip_ratio = data.get("clipRatio", self.clip_ratio)
+        self.num_textures_mipmapped = data.get("mipmapCount", self.num_textures_mipmapped)
+
+    def to_dict(self):
+        data = {}
+        data["geometryMode"] = self.geo_mode_to_dict()
+        data["otherModeH"] = self.other_mode_h_to_dict()
+        data["otherModeL"] = self.other_mode_l_to_dict()
+        if self.g_mdsft_zsrcsel == "G_ZS_PRIM":
+            data["primDepth"] = self.prim_depth.to_dict()
+        data["other"] = self.other_to_dict()
+        return data
+
+    def from_dict(self, data: dict):
+        self.geo_mode_from_dict(data.get("geometryMode", {}))
+        self.other_mode_h_from_dict(data.get("otherModeH", {}))
+        self.other_mode_l_from_dict(data.get("otherModeL", {}))
+        self.prim_depth.from_dict(data.get("primDepth", {}))
+        self.other_from_dict(data.get("other", {}))
+
     def key(self):
-        setRM = self.set_rendermode
-        rmAdv = self.rendermode_advanced_enabled
-        prim = self.g_mdsft_zsrcsel == "G_ZS_PRIM"
-        return (
-            self.g_zbuffer,
-            self.g_shade,
-            self.g_cull_front,
-            self.g_cull_back,
-            self.g_attroffset_st_enable,
-            self.g_attroffset_z_enable,
-            self.g_packed_normals,
-            self.g_lighttoalpha,
-            self.g_ambocclusion,
-            self.g_fog,
-            self.g_lighting,
-            self.g_tex_gen,
-            self.g_tex_gen_linear,
-            self.g_lod,
-            self.g_shade_smooth,
-            self.g_clipping,
-            self.g_mdsft_alpha_dither,
-            self.g_mdsft_rgb_dither,
-            self.g_mdsft_combkey,
-            self.g_mdsft_textconv,
-            self.g_mdsft_text_filt,
-            self.g_mdsft_textlod,
-            self.g_mdsft_textdetail,
-            self.g_mdsft_textpersp,
-            self.g_mdsft_cycletype,
-            self.g_mdsft_color_dither,
-            self.g_mdsft_pipeline,
-            self.g_mdsft_alpha_compare,
-            self.g_mdsft_zsrcsel,
-            self.prim_depth.key() if prim else None,
-            self.clip_ratio,
-            *self.render_mode.key(),
+        return str(self.to_dict().items())
+
+
+def draw_rdp_world_defaults(layout: UILayout, scene: Scene):
+    world = scene.world
+    if world is None:
+        layout.box().label(text="No World Selected In Scene", icon="WORLD")
+        return
+    rdp_defaults = world.rdp_defaults
+    col = layout.column()
+    col.box().label(text="RDP Default Settings", icon="WORLD")
+    col.label(text="Saved to Repo Settings file", icon="PROPERTIES")
+    multilineLabel(
+        col,
+        text="If a material setting is the same as the default setting\nit won't be set, otherwise a revert will be added.",
+    )
+    if scene.gameEditorMode == "Homebrew":
+        multilineLabel(
+            col.box(),
+            text="Homebrew mode defaults to ucode defaults,\nmake sure to set your own.",
+            icon="INFO",
         )
+    ui_geo_mode(rdp_defaults, world, col, True)
+    ui_upper_mode(rdp_defaults, world, col, True)
+    ui_lower_mode(rdp_defaults, world, col, True)
+    ui_other(rdp_defaults, world, col, True)
 
 
 class DefaultRDPSettingsPanel(Panel):
@@ -3268,19 +4074,8 @@ class DefaultRDPSettingsPanel(Panel):
     bl_context = "world"
     bl_options = {"HIDE_HEADER"}
 
-    @classmethod
-    def poll(cls, context):
-        return context.scene.gameEditorMode == "SM64"
-
     def draw(self, context):
-        world = context.scene.world
-        layout = self.layout
-        layout.box().label(text="RDP Default Settings")
-        layout.label(text="If a material setting is a same as a default setting, then it won't be set.")
-        ui_geo_mode(world.rdp_defaults, world, layout, True)
-        ui_upper_mode(world.rdp_defaults, world, layout, True)
-        ui_lower_mode(world.rdp_defaults, world, layout, True)
-        ui_other(world.rdp_defaults, world, layout, True)
+        draw_rdp_world_defaults(self.layout, context.scene)
 
 
 class CelLevelProperty(PropertyGroup):
@@ -3331,6 +4126,35 @@ class CelLevelProperty(PropertyGroup):
         default=1,
     )
 
+    def to_dict(self):
+        tint_data = {}
+        data = {"thresholdMode": self.threshMode.upper(), "threshold": self.threshold, "tint": tint_data}
+        tint_data["type"] = self.tintType.upper()
+        if self.tintType == "Fixed":
+            tint_data["level"] = self.tintFixedLevel
+            tint_data["color"] = get_clean_color(self.tintFixedColor)
+        elif self.tintType == "Segment":
+            tint_data["segment"] = self.tintSegmentNum
+            tint_data["offset"] = self.tintSegmentOffset
+        elif self.tintType == "Light":
+            tint_data["level"] = self.tintFixedLevel
+            tint_data["light"] = self.tintLightSlot
+        return data
+
+    def from_dict(self, data: dict):
+        self.threshMode = data.get("thresholdMode", "LIGHTER").lower().capitalize()
+        self.threshold = data.get("threshold", 128)
+        tint = data.get("tint", {})
+        self.tintType = tint.get("type", "FIXED").lower().capitalize()
+        self.tintFixedLevel = tint.get("level", 50)
+        self.tintFixedColor = tint.get("color", [0.0, 0.0, 0.0])
+        self.tintSegmentNum = tint.get("segment", 8)
+        self.tintSegmentOffset = tint.get("offset", 0)
+        self.tintLightSlot = tint.get("light", 1)
+
+    def key(self):
+        return str(self.to_dict().items())
+
 
 class CelShadingProperty(PropertyGroup):
     tintPipeline: bpy.props.EnumProperty(items=enumCelTintPipeline, name="Tint pipeline", default="CC")
@@ -3341,6 +4165,15 @@ class CelShadingProperty(PropertyGroup):
         update=update_cel_cutout_source,
     )
     levels: bpy.props.CollectionProperty(type=CelLevelProperty, name="Cel levels")
+
+    def to_dict(self):
+        return prop_group_to_json(self)
+
+    def from_dict(self, data: dict):
+        json_to_prop_group(self, data)
+
+    def key(self):
+        return str(self.to_dict().items())
 
 
 def celGetMaterialLevels(materialName):
@@ -3376,65 +4209,21 @@ class CelLevelRemove(bpy.types.Operator):
         return {"FINISHED"}
 
 
-def getOptimalFormat(tex, curFormat, isMultitexture):
-    texFormat = "RGBA16"
-    if isMultitexture:
-        return curFormat
-    if tex.size[0] * tex.size[1] > 8192:  # Image too big
-        return curFormat
+class ApplyMaterialPresetOperator(Operator):
+    bl_idname = "material.f3d_preset_apply"
+    bl_label = "Apply F3D Material Preset"
 
-    isGreyscale = True
-    hasAlpha4bit = False
-    hasAlpha1bit = False
-    pixelValues = []
+    filepath: bpy.props.StringProperty()
 
-    # N64 is -Y, Blender is +Y
-    pixels = tex.pixels[:]
-    for j in reversed(range(tex.size[1])):
-        for i in range(tex.size[0]):
-            color = [1, 1, 1, 1]
-            for field in range(tex.channels):
-                color[field] = pixels[(j * tex.size[0] + i) * tex.channels + field]
-            if not (color[0] == color[1] and color[1] == color[2]):
-                isGreyscale = False
-            if color[3] < 0.9375:
-                hasAlpha4bit = True
-            if color[3] < 0.5:
-                hasAlpha1bit = True
-            pixelColor = getRGBA16Tuple(color)
-            if pixelColor not in pixelValues:
-                pixelValues.append(pixelColor)
-
-    if isGreyscale:
-        if tex.size[0] * tex.size[1] > 4096:
-            if not hasAlpha1bit:
-                texFormat = "I4"
-            else:
-                texFormat = "IA4"
-        else:
-            if not hasAlpha4bit:
-                texFormat = "I8"
-            else:
-                texFormat = "IA8"
-    else:
-        if len(pixelValues) <= 16:
-            texFormat = "CI4"
-        elif len(pixelValues) <= 256 and tex.size[0] * tex.size[1] <= 2048:
-            texFormat = "CI8"
-        else:
-            texFormat = "RGBA16"
-
-    return texFormat
-
-
-def getCurrentPresetDir():
-    return "f3d/" + bpy.context.scene.gameEditorMode.lower()
+    def execute(self, context: Context):
+        material_apply_preset(context.material, self.filepath)
+        return {"FINISHED"}
 
 
 # modules/bpy_types.py -> Menu
 class MATERIAL_MT_f3d_presets(Menu):
     bl_label = "F3D Material Presets"
-    preset_operator = "script.execute_preset"
+    preset_operator = ApplyMaterialPresetOperator.bl_idname
 
     def draw(self, _context):
         """
@@ -3450,12 +4239,21 @@ class MATERIAL_MT_f3d_presets(Menu):
         ext_valid = getattr(self, "preset_extensions", {".py", ".xml"})
         props_default = getattr(self, "preset_operator_defaults", None)
         add_operator = getattr(self, "preset_add_operator", None)
-        presetDir = getCurrentPresetDir()
+
+        game = bpy.context.scene.gameEditorMode.lower()
         paths = bpy.utils.preset_paths("f3d/user")
         if not bpy.context.scene.f3dUserPresetsOnly:
-            paths += bpy.utils.preset_paths(presetDir)
-            if bpy.context.scene.f3d_type == "F3DEX3":
-                paths += bpy.utils.preset_paths(f"{presetDir}_f3dex3")
+            if game == "sm64":
+                if bpy.context.scene.fast64.sm64.lighting_engine_presets:
+                    paths += bpy.utils.preset_paths("f3d/sm64_lighting_engine")
+                else:
+                    paths += bpy.utils.preset_paths("f3d/sm64")
+            elif game in {"oot", "mm"}:
+                paths += bpy.utils.preset_paths("f3d/oot")
+                if bpy.context.scene.f3d_type == "F3DEX3":
+                    paths += bpy.utils.preset_paths("f3d/oot_f3dex3")
+            else:
+                paths += bpy.utils.preset_paths(f"f3d/{game}")
         self.path_menu(
             paths,
             self.preset_operator,
@@ -3471,15 +4269,6 @@ class AddPresetF3D(AddPresetBase, Operator):
     bl_idname = "material.f3d_preset_add"
     bl_label = "Add F3D Material Preset"
     preset_menu = "MATERIAL_MT_f3d_presets"
-
-    # variable used for all preset values
-    # do NOT set "mat" in this operator, even in a for loop! it overrides this value
-    preset_defines = ["f3d_mat = bpy.context.material.f3d_mat"]
-
-    # properties to store in the preset
-    preset_values = [
-        "f3d_mat",
-    ]
 
     # where to store the preset
     preset_subdir = "f3d/user"
@@ -3626,16 +4415,12 @@ class AddPresetF3D(AddPresetBase, Operator):
                     file_preset = open(filepath, "w", encoding="utf-8")
                     file_preset.write("import bpy\n")
 
-                    if hasattr(self, "preset_defines"):
-                        for rna_path in self.preset_defines:
-                            exec(rna_path)
-                            file_preset.write("%s\n" % rna_path)
-                        file_preset.write("\n")
+                    f3d_mat = bpy.context.material.f3d_mat
+                    file_preset.write("f3d_mat = bpy.context.material.f3d_mat\n")
+                    file_preset.write("\n")
                     file_preset.write("bpy.context.material.f3d_update_flag = True\n")
 
-                    for rna_path in self.preset_values:
-                        value = eval(rna_path)
-                        rna_recursive_attr_expand(value, rna_path, 1)
+                    rna_recursive_attr_expand(f3d_mat, "f3d_mat", 1)
 
                     file_preset.write("bpy.context.material.f3d_update_flag = False\n")
                     file_preset.write(
@@ -3699,96 +4484,73 @@ class AddPresetF3D(AddPresetBase, Operator):
         return {"FINISHED"}
 
 
-def convertToNewMat(material, oldMat):
-    material.f3d_mat.presetName = oldMat.get("presetName", "Custom")
-
-    material.f3d_mat.scale_autoprop = oldMat.get("scale_autoprop", material.f3d_mat.scale_autoprop)
-    material.f3d_mat.uv_basis = oldMat.get("uv_basis", material.f3d_mat.uv_basis)
-
-    # Combiners
-    if "combiner1" in oldMat:
-        recursiveCopyOldPropertyGroup(oldMat["combiner1"], material.f3d_mat.combiner1)
-    if "combiner2" in oldMat:
-        recursiveCopyOldPropertyGroup(oldMat["combiner2"], material.f3d_mat.combiner2)
-
-    # Texture animation
-    material.f3d_mat.menu_procAnim = oldMat.get("menu_procAnim", material.f3d_mat.menu_procAnim)
-    if "UVanim" in oldMat:
-        recursiveCopyOldPropertyGroup(oldMat["UVanim"], material.f3d_mat.UVanim0)
-    if "UVanim_tex1" in oldMat:
-        recursiveCopyOldPropertyGroup(oldMat["UVanim_tex1"], material.f3d_mat.UVanim1)
-
-    # material textures
-    material.f3d_mat.tex_scale = oldMat.get("tex_scale", material.f3d_mat.tex_scale)
-    recursiveCopyOldPropertyGroup(oldMat["tex0"], material.f3d_mat.tex0)
-    recursiveCopyOldPropertyGroup(oldMat["tex1"], material.f3d_mat.tex1)
-
-    # Should Set?
-    material.f3d_mat.set_prim = oldMat.get("set_prim", material.f3d_mat.set_prim)
-    material.f3d_mat.set_lights = oldMat.get("set_lights", material.f3d_mat.set_lights)
-    material.f3d_mat.set_env = oldMat.get("set_env", material.f3d_mat.set_env)
-    material.f3d_mat.set_blend = oldMat.get("set_blend", material.f3d_mat.set_blend)
-    material.f3d_mat.set_key = oldMat.get("set_key", material.f3d_mat.set_key)
-    material.f3d_mat.set_k0_5 = oldMat.get("set_k0_5", material.f3d_mat.set_k0_5)
-    material.f3d_mat.set_combiner = oldMat.get("set_combiner", material.f3d_mat.set_combiner)
-    material.f3d_mat.use_default_lighting = oldMat.get("use_default_lighting", material.f3d_mat.use_default_lighting)
+def convertToNewMat(material):
+    old_to_new_props = {
+        "presetName": "presetName",
+        "scale_autoprop": "scale_autoprop",
+        "uv_basis": "uv_basis",
+        "combiner1": "combiner1",
+        "combiner2": "combiner2",
+        "menu_procAnim": "menu_procAnim",
+        "UVanim0": "UVanim",
+        "UVanim1": "UVanim_tex1",
+        "tex_scale": "tex_scale",
+        "tex0": "tex0",
+        "tex1": "tex1",
+        "set_prim": "set_prim",
+        "set_lights": "set_lights",
+        "set_env": "set_env",
+        "set_blend": "set_blend",
+        "set_key": "set_key",
+        "set_k0_5": "set_k0_5",
+        "set_combiner": "set_combiner",
+        "use_default_lighting": "use_default_lighting",
+        "blend_color": "blend_color",
+        "key_scale": "key_scale",
+        "key_width": "key_width",
+        "k0": "k0",
+        "k1": "k1",
+        "k2": "k2",
+        "k3": "k3",
+        "k4": "k4",
+        "k5": "k5",
+        "prim_lod_frac": "prim_lod_frac",
+        "prim_lod_min": "prim_lod_min",
+        "default_light_color": "default_light_color",
+        "ambient_light_color": "ambient_light_color",
+        "fog_color": "fog_color",
+        "fog_position": "fog_position",
+        "set_fog": "set_fog",
+        "use_global_fog": "use_global_fog",
+        "menu_geo": "menu_geo",
+        "menu_upper": "menu_upper",
+        "menu_lower": "menu_lower",
+        "menu_other": "menu_other",
+        "menu_lower_render": "menu_lower_render",
+        "rdp_settings": "rdp_settings",
+    }
+    for new, old in old_to_new_props.items():
+        upgrade_old_prop(material.f3d_mat, new, material, old)
 
     # Colors
-    nodes = oldMat.node_tree.nodes
+    nodes = material.node_tree.nodes
 
-    if oldMat.mat_ver == 3:
+    if material.mat_ver == 3:
         prim = nodes["Primitive Color Output"].inputs[0].default_value
         env = nodes["Environment Color Output"].inputs[0].default_value
     else:
         prim = nodes["Primitive Color"].outputs[0].default_value
         env = nodes["Environment Color"].outputs[0].default_value
 
-    material.f3d_mat.blend_color = oldMat.get("blend_color", material.f3d_mat.blend_color)
     material.f3d_mat.prim_color = prim
     material.f3d_mat.env_color = env
     if "Chroma Key Center" in nodes:
         material.f3d_mat.key_center = nodes["Chroma Key Center"].outputs[0].default_value
 
-    # Chroma
-    material.f3d_mat.key_scale = oldMat.get("key_scale", material.f3d_mat.key_scale)
-    material.f3d_mat.key_width = oldMat.get("key_width", material.f3d_mat.key_width)
-
-    # Convert
-    material.f3d_mat.k0 = oldMat.get("k0", material.f3d_mat.k0)
-    material.f3d_mat.k1 = oldMat.get("k1", material.f3d_mat.k1)
-    material.f3d_mat.k2 = oldMat.get("k2", material.f3d_mat.k2)
-    material.f3d_mat.k3 = oldMat.get("k3", material.f3d_mat.k3)
-    material.f3d_mat.k4 = oldMat.get("k4", material.f3d_mat.k4)
-    material.f3d_mat.k5 = oldMat.get("k5", material.f3d_mat.k5)
-
-    # Prim
-    material.f3d_mat.prim_lod_frac = oldMat.get("prim_lod_frac", material.f3d_mat.prim_lod_frac)
-    material.f3d_mat.prim_lod_min = oldMat.get("prim_lod_min", material.f3d_mat.prim_lod_min)
-
     # lights
-    material.f3d_mat.default_light_color = oldMat.get("default_light_color", material.f3d_mat.default_light_color)
-    material.f3d_mat.ambient_light_color = oldMat.get("ambient_light_color", material.f3d_mat.ambient_light_color)
     for i in range(1, 8):
-        old_light = oldMat.get(f"f3d_light{str(i)}")
-        # can be a broken property with V1 materials (IDPropertyGroup), thankfully this isnt typical to see when upgrading but
-        # this method is safer
-        if type(old_light) is Light:
-            setattr(material.f3d_mat, f"f3d_light{str(i)}", old_light)
-
-    # Fog Properties
-    material.f3d_mat.fog_color = oldMat.get("fog_color", material.f3d_mat.fog_color)
-    material.f3d_mat.fog_position = oldMat.get("fog_position", material.f3d_mat.fog_position)
-    material.f3d_mat.set_fog = oldMat.get("set_fog", material.f3d_mat.set_fog)
-    material.f3d_mat.use_global_fog = oldMat.get("use_global_fog", material.f3d_mat.use_global_fog)
-
-    # geometry mode
-    material.f3d_mat.menu_geo = oldMat.get("menu_geo", material.f3d_mat.menu_geo)
-    material.f3d_mat.menu_upper = oldMat.get("menu_upper", material.f3d_mat.menu_upper)
-    material.f3d_mat.menu_lower = oldMat.get("menu_lower", material.f3d_mat.menu_lower)
-    material.f3d_mat.menu_other = oldMat.get("menu_other", material.f3d_mat.menu_other)
-    material.f3d_mat.menu_lower_render = oldMat.get("menu_lower_render", material.f3d_mat.menu_lower_render)
-    if "rdp_settings" in oldMat:
-        recursiveCopyOldPropertyGroup(oldMat["rdp_settings"], material.f3d_mat.rdp_settings)
+        light_attr = f"f3d_light{str(i)}"
+        upgrade_old_prop(material.f3d_mat, light_attr, material, light_attr)
 
 
 class F3DMaterialProperty(PropertyGroup):
@@ -4112,83 +4874,245 @@ class F3DMaterialProperty(PropertyGroup):
     use_cel_shading: bpy.props.BoolProperty(name="Use Cel Shading", update=update_cel_cutout_source)
     cel_shading: bpy.props.PointerProperty(type=CelShadingProperty)
 
+    @property
+    def is_multi_tex(self):
+        return combiner_uses_tex0(self) and combiner_uses_tex1(self)
+
+    @property
+    def uv_basis_index(self) -> int | None:
+        uses_tex0, uses_tex1 = combiner_uses_tex0(self), combiner_uses_tex1(self)
+        if uses_tex0 and uses_tex1:
+            value = self.uv_basis.lstrip("TEXEL")
+            try:
+                return int(value)
+            except ValueError:
+                return None
+        return 0 if uses_tex0 else (1 if uses_tex1 else None)
+
+    def combiner_to_dict(self):
+        cycles = [self.combiner1.to_dict()]
+        if self.rdp_settings.g_mdsft_cycletype == "G_CYC_2CYCLE":
+            cycles.append(self.combiner2.to_dict())
+        return {"set": self.set_combiner, "cycles": cycles}
+
+    def combiner_from_dict(self, data: dict):
+        self.set_combiner = data.get("set", self.set_combiner)
+        cycles = data.get("cycles", [])
+        if len(cycles) >= 1:
+            self.combiner1.from_dict(cycles[0])
+        if len(cycles) >= 2:
+            self.combiner2.from_dict(cycles[1])
+
+    def f3dex3_colors_to_dict(self):
+        data = {}
+        rdp = self.rdp_settings
+        if rdp.g_ambocclusion:
+            data["ambientOcclusion"] = {
+                "set": self.set_ao,
+                "ambient": self.ao_ambient,
+                "directional": self.ao_directional,
+                "point": self.ao_point,
+            }
+        if rdp.g_fresnel_color or rdp.g_fresnel_alpha:
+            data["fresnel"] = {"set": self.set_fresnel, "low": self.fresnel_lo, "high": self.fresnel_hi}
+        attr_offset = {}
+        if rdp.g_attroffset_st_enable:
+            attr_offset["st"] = {"set": self.set_attroffs_st, "value": list(self.attroffs_st)}
+        if rdp.g_attroffset_z_enable:
+            attr_offset["z"] = {"set": self.set_attroffs_z, "value": self.attroffs_z}
+        if attr_offset:
+            data["attributeOffset"] = attr_offset
+        if self.use_cel_shading:
+            data["celShading"] = self.cel_shading.to_dict()
+        return data
+
+    def f3dex3_colors_from_dict(self, data: dict):
+        ao = data.get("ambientOcclusion", {})
+        self.set_ao = ao.get("set", self.set_ao)
+        self.ao_ambient = ao.get("ambient", self.ao_ambient)
+        self.ao_directional = ao.get("directional", self.ao_directional)
+        self.ao_point = ao.get("point", self.ao_point)
+        fresnel = data.get("fresnel", {})
+        self.set_fresnel = fresnel.get("set", self.set_fresnel)
+        self.fresnel_lo = fresnel.get("low", self.fresnel_lo)
+        self.fresnel_hi = fresnel.get("high", self.fresnel_hi)
+        attr_offset = data.get("attributeOffset", {})
+        st_attr_offset = attr_offset.get("st", {})
+        self.set_attroffs_st = st_attr_offset.get("set", self.set_attroffs_st)
+        self.attroffs_st = st_attr_offset.get("value", self.attroffs_st)
+        z_attr_offset = attr_offset.get("z", {})
+        self.set_attroffs_z = z_attr_offset.get("set", self.set_attroffs_z)
+        self.attroffs_z = z_attr_offset.get("value", self.attroffs_z)
+        cel_shading = data.get("celShading", {})
+        if cel_shading:
+            self.use_cel_shading = True
+            self.cel_shading.from_dict(cel_shading)
+
+    def lights_to_dict(self, use_dict: dict[str]):
+        if not (use_dict["Shade"] and self.rdp_settings.g_lighting and self.set_lights):
+            return {}
+        lights = []
+
+        def add_fast64_f3d_light_to_list(light: bpy.types.Light, light_list: list = lights):
+            if light is None:
+                return
+            for obj in bpy.context.scene.objects:
+                if obj.data == light.original:
+                    light_list.append(
+                        {
+                            "color": get_clean_color(light.color),
+                            "direction": list(getObjDirectionVec(obj, True)),
+                        }
+                    )
+
+        ambient = get_clean_color(self.ambient_light_color)
+        if self.use_default_lighting:
+            lights.append({"color": get_clean_color(self.default_light_color)})
+            if self.set_ambient_from_light:
+                ambient = None
+        else:
+            for i in range(1, 8):
+                add_fast64_f3d_light_to_list(self.get(f"f3d_light{str(i)}"), lights)
+        return {"lights": lights, "ambientColor": ambient}
+
+    def lights_from_dict(self, data: dict):
+        lights = data.get("lights", [])
+        if len(lights) == 1 and not "direction" in lights[0] and "color" in lights[0]:  # Default lighting
+            self.use_default_lighting = True
+            self.default_light_color = lights[0]["color"] + [1.0]
+        else:
+            self.use_default_lighting = False
+        # TODO: Figure out conversion for object lights
+        ambient = data.get("ambientColor", [])
+        self.set_ambient_from_light = not ambient
+        if ambient:
+            self.ambient_light_color = ambient + [1.0]
+
+    def f3d_colors_to_dict(self, use_dict: dict[str]):
+        data = {}
+        if self.rdp_settings.g_lighting and self.rdp_settings.g_shade and use_dict["Shade"]:
+            data["lights"] = {"set": self.set_lights, **self.lights_to_dict(use_dict)}
+        return data
+
+    def f3d_colors_from_dict(self, data: dict):
+        lighting = data.get("lights", {})
+        self.set_lights = lighting.get("set", self.set_lights)
+        self.lights_from_dict(lighting)
+
+    def n64_colors_to_dict(self, use_dict: dict[str]):
+        data = {}
+        if use_dict["Environment"]:
+            data["environment"] = {
+                "set": self.set_env,
+                "color": get_clean_color(self.env_color, include_alpha=True),
+            }
+        if use_dict["Primitive"]:
+            data["primitive"] = {
+                "set": self.set_prim,
+                "color": get_clean_color(self.prim_color, include_alpha=True),
+                "minLoDRatio": self.prim_lod_min,
+                "loDFraction": self.prim_lod_frac,
+            }
+        if use_dict["Key"]:
+            data["chromaKey"] = {
+                "set": self.set_key,
+                "center": get_clean_color(self.key_center),
+                "scale": list(self.key_scale),
+                "width": list(self.key_width),
+            }
+        if use_dict["Convert"]:
+            data["yuvConvert"] = {
+                "set": self.set_k0_5,
+                "values": [round(k, 4) for k in (self.k0, self.k1, self.k2, self.k3, self.k4, self.k5)],
+            }
+
+        rdp = self.rdp_settings
+        if rdp.using_fog:
+            data["fog"] = {
+                "set": self.set_fog,
+                "color": get_clean_color(self.fog_color, include_alpha=True),
+                "range": list(self.fog_position),
+            }
+        data["blend"] = {
+            "set": self.set_blend,
+            "color": get_clean_color(self.blend_color, include_alpha=True),
+        }
+        return data
+
+    def n64_colors_from_dict(self, data: dict):
+        enviroment = data.get("environment", {})
+        self.set_env = enviroment.get("set", self.set_env)
+        if "color" in enviroment:
+            self.env_color = enviroment.get("color")
+        primitive = data.get("primitive", {})
+        self.set_prim = primitive.get("set", self.set_prim)
+        if "color" in primitive:
+            self.prim_color = primitive.get("color")
+        self.prim_lod_min, self.prim_lod_frac = (
+            primitive.get("minLoDRatio", self.prim_lod_min),
+            primitive.get("loDFraction", self.prim_lod_frac),
+        )
+        key = data.get("chromaKey", {})
+        self.set_key = key.get("set", self.set_key)
+        if "center" in key:
+            self.key_center = key.get("center") + [1.0]
+        self.key_scale, self.key_width = (
+            key.get("scale", list(self.key_scale)),
+            key.get("width", list(self.key_width)),
+        )
+        convert = data.get("yuvConvert", {})
+        self.set_k0_5 = convert.get("set", self.set_k0_5)
+        self.k0, self.k1, self.k2, self.k3, self.k4, self.k5 = convert.get(
+            "values", [self.k0, self.k1, self.k2, self.k3, self.k4, self.k5]
+        )
+        fog = data.get("fog", {})
+        self.set_fog = fog.get("set", self.set_fog)
+        if "color" in fog:
+            self.fog_color = fog.get("color")
+        self.fog_position = fog.get("range", list(self.fog_position))
+        blend = data.get("blend", {})
+        self.set_blend = blend.get("set", self.set_blend)
+        if "color" in blend:
+            self.blend_color = blend.get("color")
+
+    def colors_to_dict(self, f3d, use_dict: dict[str]):
+        f3d = f3d if f3d else get_F3D_GBI()
+        data = {**self.n64_colors_to_dict(use_dict), **self.f3d_colors_to_dict(use_dict)}
+        if f3d.F3DEX_GBI_3:
+            data.update(self.f3dex3_colors_to_dict(f3d))
+
+    def colors_from_dict(self, data: dict):
+        self.f3d_colors_from_dict(data)
+        self.f3dex3_colors_from_dict(data)
+
+    def extra_texture_settings_to_dict(self):
+        data = {}
+        if not self.scale_autoprop:
+            data["textureScale"] = [round(value, 4) for value in self.tex_scale]
+        if self.use_large_textures:
+            data["largeTextureMode"] = {"edges": self.large_edges.upper()}
+        if (uv_basis := self.uv_basis_index) is not None:
+            data["uvBasis"] = uv_basis
+        return data
+
+    def extra_texture_settings_from_dict(self, data):
+        self.tex_scale = data.get("textureScale", self.tex_scale)
+        large_mode = data.get("largeTextureMode", {})
+        self.use_large_textures = bool(large_mode)
+        self.large_edges = large_mode.get("edges", self.large_edges.upper()).lower().capitalize()
+        self.uv_basis = "TEXEL" + str(data.get("uvBasis", 0))
+
     def key(self) -> F3DMaterialHash:
-        useDefaultLighting = self.set_lights and self.use_default_lighting
         return (
-            self.scale_autoprop,
-            self.uv_basis,
             self.UVanim0.key(),
             self.UVanim1.key(),
-            tuple([round(value, 4) for value in self.tex_scale]),
             self.tex0.key(),
             self.tex1.key(),
             self.rdp_settings.key(),
             self.draw_layer.key(),
-            self.use_large_textures,
-            self.use_cel_shading,
-            self.cel_shading.tintPipeline if self.use_cel_shading else None,
-            tuple(
-                [
-                    (
-                        c.threshMode,
-                        c.threshold,
-                        c.tintType,
-                        c.tintFixedLevel,
-                        c.tintFixedColor,
-                        c.tintSegmentNum,
-                        c.tintSegmentOffset,
-                        c.tintLightSlot,
-                    )
-                    for c in self.cel_shading.levels
-                ]
-            )
-            if self.use_cel_shading
-            else None,
-            self.use_default_lighting,
-            self.set_blend,
-            self.set_prim,
-            self.set_env,
-            self.set_key,
-            self.set_k0_5,
-            self.set_combiner,
-            self.set_lights,
-            self.set_fog,
-            tuple([round(value, 4) for value in self.blend_color]) if self.set_blend else None,
-            tuple([round(value, 4) for value in self.prim_color]) if self.set_prim else None,
-            round(self.prim_lod_frac, 4) if self.set_prim else None,
-            round(self.prim_lod_min, 4) if self.set_prim else None,
-            tuple([round(value, 4) for value in self.env_color]) if self.set_env else None,
-            tuple([round(value, 4) for value in self.key_center]) if self.set_key else None,
-            tuple([round(value, 4) for value in self.key_scale]) if self.set_key else None,
-            tuple([round(value, 4) for value in self.key_width]) if self.set_key else None,
-            round(self.k0, 4) if self.set_k0_5 else None,
-            round(self.k1, 4) if self.set_k0_5 else None,
-            round(self.k2, 4) if self.set_k0_5 else None,
-            round(self.k3, 4) if self.set_k0_5 else None,
-            round(self.k4, 4) if self.set_k0_5 else None,
-            round(self.k5, 4) if self.set_k0_5 else None,
-            self.combiner1.key() if self.set_combiner else None,
-            self.combiner2.key() if self.set_combiner else None,
-            tuple([round(value, 4) for value in (self.ao_ambient, self.ao_directional, self.ao_point)])
-            if self.set_ao
-            else None,
-            tuple([round(value, 4) for value in (self.fresnel_lo, self.fresnel_hi)]) if self.set_fresnel else None,
-            tuple([round(value, 4) for value in self.attroffs_st]) if self.set_attroffs_st else None,
-            self.attroffs_z if self.set_attroffs_z else None,
-            tuple([round(value, 4) for value in self.fog_color]) if self.set_fog else None,
-            tuple([round(value, 4) for value in self.fog_position]) if self.set_fog else None,
-            tuple([round(value, 4) for value in self.default_light_color]) if useDefaultLighting else None,
-            self.set_ambient_from_light if useDefaultLighting else None,
-            tuple([round(value, 4) for value in self.ambient_light_color])
-            if useDefaultLighting and not self.set_ambient_from_light
-            else None,
-            self.f3d_light1 if not useDefaultLighting else None,
-            self.f3d_light2 if not useDefaultLighting else None,
-            self.f3d_light3 if not useDefaultLighting else None,
-            self.f3d_light4 if not useDefaultLighting else None,
-            self.f3d_light5 if not useDefaultLighting else None,
-            self.f3d_light6 if not useDefaultLighting else None,
-            self.f3d_light7 if not useDefaultLighting else None,
+            str(self.extra_texture_settings_to_dict().items()),
+            str(self.cel_shading.to_dict()) if self.use_cel_shading else None,
+            str(self.colors_to_dict(get_F3D_GBI(), all_combiner_uses(self))),
         )
 
 
@@ -4257,11 +5181,24 @@ class F3DRenderSettingsPanel(Panel):
         layout = self.layout
         layout.ui_units_x = 16
         renderSettings = context.scene.fast64.renderSettings
+        isF3DEX3 = bpy.context.scene.f3d_type == "F3DEX3"
 
         globalSettingsBox = layout.box()
         labelbox = globalSettingsBox.box()
         labelbox.label(text="Global Settings")
         labelbox.ui_units_x = 6
+
+        # Only show the update preview UI if the render engine is EEVEE,
+        # as there's no point in updating the nodes otherwise.
+        if context.scene.render.engine in {
+            "BLENDER_EEVEE",  # <4.2
+            "BLENDER_EEVEE_NEXT",  # 4.2+
+        }:
+            updatePreviewRow = globalSettingsBox.row()
+            updatePreviewRow.prop(renderSettings, "enableAutoUpdatePreview")
+            if not renderSettings.enableAutoUpdatePreview:
+                updatePreviewRow.operator(ManualUpdatePreviewOperator.bl_idname)
+            globalSettingsBox.separator()
 
         globalSettingsBox.prop(renderSettings, "enableFogPreview")
         prop_split(globalSettingsBox, renderSettings, "fogPreviewColor", "Fog Color")
@@ -4271,11 +5208,17 @@ class F3DRenderSettingsPanel(Panel):
         globalSettingsBox.separator(factor=0.125)
         # TODO: (v5) add headings
         prop_split(globalSettingsBox, renderSettings, "ambientColor", "Ambient Light")
-        prop_split(globalSettingsBox, renderSettings, "lightColor", "Light Color")
-        prop_split(globalSettingsBox, renderSettings, "lightDirection", "Light Direction")
+        prop_split(globalSettingsBox, renderSettings, "light0Color", "Light 0 Color")
+        prop_split(globalSettingsBox, renderSettings, "light0Direction", "Light 0 Direction")
+        if isF3DEX3:
+            prop_split(globalSettingsBox, renderSettings, "light0SpecSize", "Light 0 Specular Size")
+        prop_split(globalSettingsBox, renderSettings, "light1Color", "Light 1 Color")
+        prop_split(globalSettingsBox, renderSettings, "light1Direction", "Light 1 Direction")
+        if isF3DEX3:
+            prop_split(globalSettingsBox, renderSettings, "light1SpecSize", "Light 1 Specular Size")
         prop_split(globalSettingsBox, renderSettings, "useWorldSpaceLighting", "Use World Space Lighting")
 
-        if context.scene.gameEditorMode in ["SM64", "OOT"]:
+        if context.scene.gameEditorMode in ["SM64", "OOT", "MM"]:
             layout.separator(factor=0.5)
             gameSettingsBox = layout.box()
             gameSettingsBox.label(text="Preview Context")
@@ -4287,7 +5230,7 @@ class F3DRenderSettingsPanel(Panel):
 
                     gameSettingsBox.prop(renderSettings, "sm64Area")
 
-                case "OOT":
+                case "OOT" | "MM":
                     if renderSettings.ootSceneObject is not None:
                         gameSettingsBox.prop(renderSettings, "useObjectRenderPreview", text="Use Scene for Preview")
 
@@ -4307,16 +5250,16 @@ class F3DRenderSettingsPanel(Panel):
                         else:
                             numLightsNeeded = 1
                             if header.skyboxLighting == "Custom":
-                                r2 = b.row()
+                                r2 = b.row().split(factor=0.4)
                                 r2.prop(renderSettings, "ootForceTimeOfDay")
                                 if renderSettings.ootForceTimeOfDay:
                                     r2.label(text="Light Index sets first of four lights.", icon="INFO")
                                     numLightsNeeded = 4
-                            if header.skyboxLighting != "0x00":
+                            if header.skyboxLighting != "LIGHT_MODE_TIME":
                                 r.prop(renderSettings, "ootLightIdx")
                                 if renderSettings.ootLightIdx + numLightsNeeded > len(header.lightList):
                                     b.label(text="Light does not exist.", icon="QUESTION")
-                            if header.skyboxLighting == "0x00" or (
+                            if header.skyboxLighting == "LIGHT_MODE_TIME" or (
                                 header.skyboxLighting == "Custom" and renderSettings.ootForceTimeOfDay
                             ):
                                 r.prop(renderSettings, "ootTime")
@@ -4330,13 +5273,16 @@ def draw_f3d_render_settings(self, context):
 
 
 mat_classes = (
+    UpdateColorManagementPopup,
     UnlinkF3DImage0,
     UnlinkF3DImage1,
     DrawLayerProperty,
+    ApplyMaterialPresetOperator,
     MATERIAL_MT_f3d_presets,
     AddPresetF3D,
     F3DPanel,
     CreateFast3DMaterial,
+    RecreateF3DNodes,
     TextureFieldProperty,
     SetTileSizeScrollProperty,
     TextureProperty,
@@ -4355,6 +5301,7 @@ mat_classes = (
     ReloadDefaultF3DPresets,
     UpdateF3DNodes,
     F3DRenderSettingsPanel,
+    F3DMeshPanel,
 )
 
 
@@ -4396,10 +5343,9 @@ def mat_register():
     savePresets()
 
     Scene.f3d_type = bpy.props.EnumProperty(
-        name="F3D Microcode",
-        items=enumF3D,
-        default="F3D",
+        name="Microcode", items=enumF3D, default="F3D", update=update_all_material_nodes
     )
+    Scene.packed_normals_algorithm = bpy.props.EnumProperty(name="Packed normals alg", items=enumPackedNormalsAlgorithm)
 
     # RDP Defaults
     World.rdp_defaults = bpy.props.PointerProperty(type=RDPSettings)
@@ -4413,14 +5359,13 @@ def mat_register():
     Material.mat_ver = bpy.props.IntProperty(default=1)
     Material.f3d_update_flag = bpy.props.BoolProperty()
     Material.f3d_mat = bpy.props.PointerProperty(type=F3DMaterialProperty)
-    Material.menu_tab = bpy.props.EnumProperty(items=enumF3DMenu)
+    Material.menu_tab = bpy.props.EnumProperty(items=menu_items_enum)
 
     Scene.f3dUserPresetsOnly = bpy.props.BoolProperty(name="User Presets Only")
     Scene.f3d_simple = bpy.props.BoolProperty(name="Display Simple", default=True)
 
     Object.use_f3d_culling = bpy.props.BoolProperty(
-        name="Enable Culling (Applies to F3DEX and up)",
-        default=True,
+        name="Use Culling", description="F3DEX: Adds culling vertices", default=True
     )
     Object.ignore_render = bpy.props.BoolProperty(name="Ignore Render")
     Object.ignore_collision = bpy.props.BoolProperty(name="Ignore Collision")
@@ -4434,12 +5379,16 @@ def mat_register():
         default=10,
     )
     Object.f3d_lod_always_render_farthest = bpy.props.BoolProperty(name="Always Render Farthest LOD")
+    Object.is_occlusion_planes = bpy.props.BoolProperty(name="Is Occlusion Planes")
 
     VIEW3D_HT_header.append(draw_f3d_render_settings)
+    bpy.app.handlers.load_post.append(load_handler)
 
 
 def mat_unregister():
     VIEW3D_HT_header.remove(draw_f3d_render_settings)
+    while load_handler in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(load_handler)
 
     del Material.menu_tab
     del Material.f3d_mat
@@ -4454,6 +5403,7 @@ def mat_unregister():
     del Scene.f3dUserPresetsOnly
     del Object.f3d_lod_z
     del Object.f3d_lod_always_render_farthest
+    del Object.is_occlusion_planes
 
     for cls in reversed(mat_classes):
         unregister_class(cls)

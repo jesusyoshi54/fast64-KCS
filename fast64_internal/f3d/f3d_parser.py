@@ -1,8 +1,23 @@
+import bmesh
+import bpy
+import mathutils
+import re
+import math
+import traceback
+import ast
+
 from typing import Union, Optional, Callable, Any, TYPE_CHECKING
-import bmesh, bpy, mathutils, re, math, traceback
-from mathutils import Vector
+from collections import defaultdict
+from mathutils import Vector, Matrix
 from bpy.utils import register_class, unregister_class
+
+# TODO: remove `import *`
+from ..utility import *
 from .f3d_gbi import *
+
+from .f3d_writer import BufferVertex, F3DVert
+from .f3d_material_helpers import F3DMaterial_UpdateLock
+
 from .f3d_material import (
     createF3DMat,
     update_preset_manual,
@@ -13,343 +28,9 @@ from .f3d_material import (
     update_node_values_of_material,
     F3DMaterialHash,
 )
-from .f3d_writer import BufferVertex, F3DVert
-from ..utility import *
-import ast
-from .f3d_material_helpers import F3DMaterial_UpdateLock
 
 if TYPE_CHECKING:
     from .f3d_material import RDPSettings
-
-
-colorCombinationCommands = [
-    0x03,  # load lighting data
-    0xB6,  # clear geometry params
-    0xB7,  # set geometry params
-    0xBB,  # set texture scaling factor
-    0xF3,  # set texture size
-    0xF5,  # set texture properties
-    0xF7,  # set fill color
-    0xF8,  # set fog color
-    0xFB,  # set env color
-    0xFC,  # set color combination
-    0xFD,  # load texture
-]
-
-drawCommands = [0x04, 0xBF]  # load vertex data  # draw triangle
-
-
-def getAxisVector(enumValue):
-    sign = -1 if enumValue[0] == "-" else 1
-    axis = enumValue[0] if sign == 1 else enumValue[1]
-    return (sign if axis == "X" else 0, sign if axis == "Y" else 0, sign if axis == "Z" else 0)
-
-
-def getExportRotation(forwardAxisEnum, convertTransformMatrix):
-    if "Z" in forwardAxisEnum:
-        print("Z axis reserved for verticals.")
-        return None
-    elif forwardAxisEnum == "X":
-        rightAxisEnum = "-Y"
-    elif forwardAxisEnum == "-Y":
-        rightAxisEnum = "-X"
-    elif forwardAxisEnum == "-X":
-        rightAxisEnum = "Y"
-    else:
-        rightAxisEnum = "X"
-
-    forwardAxis = getAxisVector(forwardAxisEnum)
-    rightAxis = getAxisVector(rightAxisEnum)
-
-    upAxis = (0, 0, 1)
-
-    # Z assumed to be up
-    columns = [rightAxis, forwardAxis, upAxis]
-    localToBlenderRotation = mathutils.Matrix(
-        [[col[0] for col in columns], [col[1] for col in columns], [col[2] for col in columns]]
-    ).to_quaternion()
-
-    return convertTransformMatrix.to_quaternion() @ localToBlenderRotation
-
-
-def F3DtoBlenderObject(romfile, startAddress, scene, newname, transformMatrix, segmentData, shadeSmooth):
-    mesh = bpy.data.meshes.new(newname + "-mesh")
-    obj = bpy.data.objects.new(newname, mesh)
-    scene.collection.objects.link(obj)
-    createBlankMaterial(obj)
-
-    bMesh = bmesh.new()
-    bMesh.from_mesh(mesh)
-
-    parseF3DBinary(romfile, startAddress, scene, bMesh, obj, transformMatrix, newname, segmentData, [None] * 16 * 16)
-
-    # bmesh.ops.rotate(bMesh, cent = [0,0,0],
-    # 	matrix = blenderToSM64Rotation,
-    # 	verts = bMesh.verts)
-    bMesh.to_mesh(mesh)
-    bMesh.free()
-    mesh.update()
-
-    if shadeSmooth:
-        bpy.ops.object.select_all(action="DESELECT")
-        obj.select_set(True)
-        bpy.ops.object.shade_smooth()
-
-    return obj
-
-
-def cmdToPositiveInt(cmd):
-    return cmd if cmd >= 0 else 256 + cmd
-
-
-def parseF3DBinary(romfile, startAddress, scene, bMesh, obj, transformMatrix, groupName, segmentData, vertexBuffer):
-    f3d = F3D("F3D")
-    currentAddress = startAddress
-    romfile.seek(currentAddress)
-    command = romfile.read(8)
-
-    faceSeq = bMesh.faces
-    vertSeq = bMesh.verts
-    uv_layer = bMesh.loops.layers.uv.verify()
-    deform_layer = bMesh.verts.layers.deform.verify()
-    vertexGroup = getOrMakeVertexGroup(obj, groupName)
-    groupIndex = vertexGroup.index
-
-    textureSize = [32, 32]
-
-    currentTextureAddr = -1
-    jumps = [startAddress]
-
-    # Used for remove_double op at end
-    vertList = []
-
-    while len(jumps) > 0:
-        # FD, FC, B7 (tex, shader, geomode)
-        # print(format(command[0], '#04x') + ' at ' + hex(currentAddress))
-        if command[0] == cmdToPositiveInt(f3d.G_TRI1):
-            try:
-                newVerts = interpretDrawTriangle(
-                    command, vertexBuffer, faceSeq, vertSeq, uv_layer, deform_layer, groupIndex
-                )
-                vertList.extend(newVerts)
-            except TypeError:
-                print("Ignoring triangle from unloaded vertices.")
-
-        elif command[0] == cmdToPositiveInt(f3d.G_VTX):
-            interpretLoadVertices(romfile, vertexBuffer, transformMatrix, command, segmentData)
-
-        # Note: size can usually be indicated in LoadTile / LoadBlock.
-        elif command[0] == cmdToPositiveInt(f3d.G_SETTILESIZE):
-            textureSize = interpretSetTileSize(int.from_bytes(command[4:8], "big"))
-
-        elif command[0] == cmdToPositiveInt(f3d.G_DL):
-            if command[1] == 0:
-                jumps.append(currentAddress)
-            currentAddress = decodeSegmentedAddr(command[4:8], segmentData=segmentData)
-            romfile.seek(currentAddress)
-            command = romfile.read(8)
-            continue
-
-        elif command[0] == cmdToPositiveInt(f3d.G_ENDDL):
-            currentAddress = jumps.pop()
-
-        elif command[0] == cmdToPositiveInt(f3d.G_SETGEOMETRYMODE):
-            pass
-        elif command[0] == cmdToPositiveInt(f3d.G_SETCOMBINE):
-            pass
-
-        elif command[0] == cmdToPositiveInt(f3d.G_SETTIMG):
-            currentTextureAddr = interpretSetTImage(command, segmentData)
-
-        elif command[0] == cmdToPositiveInt(f3d.G_LOADBLOCK):
-            # for now only 16bit RGBA is supported.
-            interpretLoadBlock(command, romfile, currentTextureAddr, textureSize, "RGBA", 16)
-
-        elif command[0] == cmdToPositiveInt(f3d.G_SETTILE):
-            interpretSetTile(int.from_bytes(command[4:8], "big"), None)
-
-        else:
-            pass
-            # print(format(command[0], '#04x') + ' at ' + hex(currentAddress))
-
-        currentAddress += 8
-        romfile.seek(currentAddress)
-        command = romfile.read(8)
-
-    bmesh.ops.remove_doubles(bMesh, verts=vertList, dist=0.0001)
-    return vertexBuffer
-
-
-def getPosition(vertexBuffer, index):
-    xStart = index * 16 + 0
-    yStart = index * 16 + 2
-    zStart = index * 16 + 4
-
-    xBytes = vertexBuffer[xStart : xStart + 2]
-    yBytes = vertexBuffer[yStart : yStart + 2]
-    zBytes = vertexBuffer[zStart : zStart + 2]
-
-    x = int.from_bytes(xBytes, "big", signed=True) / bpy.context.scene.blenderToSM64Scale
-    y = int.from_bytes(yBytes, "big", signed=True) / bpy.context.scene.blenderToSM64Scale
-    z = int.from_bytes(zBytes, "big", signed=True) / bpy.context.scene.blenderToSM64Scale
-
-    return (x, y, z)
-
-
-def getNormalorColor(vertexBuffer, index, isNormal=True):
-    xByte = bytes([vertexBuffer[index * 16 + 12]])
-    yByte = bytes([vertexBuffer[index * 16 + 13]])
-    zByte = bytes([vertexBuffer[index * 16 + 14]])
-    wByte = bytes([vertexBuffer[index * 16 + 15]])
-
-    if isNormal:
-        x = int.from_bytes(xByte, "big", signed=True)
-        y = int.from_bytes(yByte, "big", signed=True)
-        z = int.from_bytes(zByte, "big", signed=True)
-        return (x, y, z)
-
-    else:  # vertex color
-        r = int.from_bytes(xByte, "big") / 255
-        g = int.from_bytes(yByte, "big") / 255
-        b = int.from_bytes(zByte, "big") / 255
-        a = int.from_bytes(wByte, "big") / 255
-        return (r, g, b, a)
-
-
-def getUV(vertexBuffer, index, textureDimensions=[32, 32]):
-    uStart = index * 16 + 8
-    vStart = index * 16 + 10
-
-    uBytes = vertexBuffer[uStart : uStart + 2]
-    vBytes = vertexBuffer[vStart : vStart + 2]
-
-    u = int.from_bytes(uBytes, "big", signed=True) / 32
-    v = int.from_bytes(vBytes, "big", signed=True) / 32
-
-    # We don't know texture size, so assume 32x32.
-    u /= textureDimensions[0]
-    v /= textureDimensions[1]
-    v = 1 - v
-
-    return (u, v)
-
-
-def interpretSetTile(data, texture):
-    clampMirrorFlags = bitMask(data, 18, 2)
-
-
-def interpretSetTileSize(data):
-    hVal = bitMask(data, 0, 12)
-    wVal = bitMask(data, 12, 12)
-
-    height = hVal >> 2 + 1
-    width = wVal >> 2 + 1
-
-    return (width, height)
-
-
-def interpretLoadVertices(romfile, vertexBuffer, transformMatrix, command, segmentData=None):
-    command = int.from_bytes(command, "big", signed=True)
-
-    numVerts = bitMask(command, 52, 4) + 1
-    startIndex = bitMask(command, 48, 4)
-    dataLength = bitMask(command, 32, 16)
-    segmentedAddr = bitMask(command, 0, 32)
-
-    dataStartAddr = decodeSegmentedAddr(segmentedAddr.to_bytes(4, "big"), segmentData=segmentData)
-
-    romfile.seek(dataStartAddr)
-    data = romfile.read(dataLength)
-
-    for i in range(numVerts):
-        vert = Vector(readVectorFromShorts(data, i * 16))
-        vert = transformMatrix @ vert
-        transformedVert = bytearray(6)
-        writeVectorToShorts(transformedVert, 0, vert)
-
-        start = (startIndex + i) * 16
-        vertexBuffer[start : start + 6] = transformedVert
-        vertexBuffer[start + 6 : start + 16] = data[i * 16 + 6 : i * 16 + 16]
-
-
-# Note the divided by 0x0A, which is due to the way BF command stores indices.
-# Without this the triangles are drawn incorrectly.
-def interpretDrawTriangle(command, vertexBuffer, faceSeq, vertSeq, uv_layer, deform_layer, groupIndex):
-    verts = [None, None, None]
-
-    index0 = int(command[5] / 0x0A)
-    index1 = int(command[6] / 0x0A)
-    index2 = int(command[7] / 0x0A)
-
-    vert0 = Vector(getPosition(vertexBuffer, index0))
-    vert1 = Vector(getPosition(vertexBuffer, index1))
-    vert2 = Vector(getPosition(vertexBuffer, index2))
-
-    verts[0] = vertSeq.new(vert0)
-    verts[1] = vertSeq.new(vert1)
-    verts[2] = vertSeq.new(vert2)
-
-    tri = faceSeq.new(verts)
-
-    # Assign vertex group
-    for vert in tri.verts:
-        vert[deform_layer][groupIndex] = 1
-
-    loopIndex = 0
-    for loop in tri.loops:
-        loop[uv_layer].uv = Vector(getUV(vertexBuffer, int(command[5 + loopIndex] / 0x0A)))
-        loopIndex += 1
-
-    return verts
-
-
-def interpretSetTImage(command, levelData):
-    segmentedAddr = command[4:8]
-    return decodeSegmentedAddr(segmentedAddr, levelData)
-
-
-def interpretLoadBlock(command, romfile, textureStart, textureSize, colorFormat, colorDepth):
-    numTexels = ((int.from_bytes(command[6:8], "big")) >> 12) + 1
-
-    # This is currently broken.
-    # createNewTextureMaterial(romfile, textureStart, textureSize, numTexels, colorFormat, colorDepth, obj)
-
-
-def printvbuf(vertexBuffer):
-    for i in range(0, int(len(vertexBuffer) / 16)):
-        print(getPosition(vertexBuffer, i))
-        print(getNormalorColor(vertexBuffer, i))
-        print(getUV(vertexBuffer, i))
-
-
-def createBlankMaterial(obj):
-    material = createF3DMat(obj)
-    update_preset_manual(material, bpy.context)
-
-
-def createNewTextureMaterial(romfile, textureStart, textureSize, texelCount, colorFormat, colorDepth, obj):
-    newMat = bpy.data.materials.new("f3d_material")
-    newTex = bpy.data.textures.new("f3d_texture", "IMAGE")
-    newImg = bpy.data.images.new("f3d_texture", *textureSize, True, True)
-
-    newTex.image = newImg
-    newSlot = newMat.texture_slots.add()
-    newSlot.texture = newTex
-
-    obj.data.materials.append(newMat)
-
-    romfile.seek(textureStart)
-    texelSize = int(colorDepth / 8)
-    dataLength = texelCount * texelSize
-    textureData = romfile.read(dataLength)
-
-    if colorDepth != 16:
-        print("Warning: Only 16bit RGBA supported, input was " + str(colorDepth) + "bit " + colorFormat)
-    else:
-        print(str(texelSize) + " " + str(colorDepth))
-        for n in range(0, dataLength, texelSize):
-            oldPixel = textureData[n : n + texelSize]
-            newImg.pixels[n : n + 4] = read16bitRGBA(int.from_bytes(oldPixel, "big"))
 
 
 def math_eval(s, f3d):
@@ -362,15 +43,16 @@ def math_eval(s, f3d):
     def _eval(node):
         if isinstance(node, ast.Expression):
             return _eval(node.body)
-        elif isinstance(node, ast.Str):
-            return node.s
+        elif isinstance(node, ast.Constant):
+            if isinstance(node.value, str):
+                return node.value
+            elif isinstance(node.value, int):
+                return int(node.value)
+            else:
+                raise Exception("Unsupported constant type {}".format(type(node.value)))
         elif isinstance(node, ast.Name):
             if hasattr(f3d, node.id):
                 return getattr(f3d, node.id)
-            else:
-                return node.id
-        elif isinstance(node, ast.Num):
-            return node.n
         elif isinstance(node, ast.UnaryOp):
             if isinstance(node.op, ast.USub):
                 return -1 * _eval(node.operand)
@@ -406,7 +88,7 @@ def getTileSize(value, f3d):
 
 def getTileClampMirror(value, f3d):
     data = math_eval(value, f3d)
-    return [(data & f3d.G_TX_CLAMP) != 0, (data & f3d.G_TX_MIRROR) != 0]
+    return ((data & f3d.G_TX_CLAMP) != 0, (data & f3d.G_TX_MIRROR) != 0)
 
 
 def getTileMask(value, f3d):
@@ -428,15 +110,6 @@ def renderModeMask(rendermode, cycle, blendOnly):
         return rendermode & (3 << 30 | 3 << 26 | 3 << 22 | 3 << 18 | nonBlend)
     else:
         return rendermode & (3 << 28 | 3 << 24 | 3 << 20 | 3 << 16 | nonBlend)
-
-
-def convertF3DUV(value, maxSize):
-    try:
-        valueBytes = int.to_bytes(round(value), 2, "big", signed=True)
-    except OverflowError:
-        valueBytes = int.to_bytes(round(value), 2, "big", signed=False)
-
-    return ((int.from_bytes(valueBytes, "big", signed=True) / 32) + 0.5) / (maxSize if maxSize > 0 else 1)
 
 
 class F3DTextureReference:
@@ -463,6 +136,8 @@ class F3DContext:
         self.materialContext.f3d_update_flag = True  # Don't want visual updates while parsing
         # If this is not disabled, then tex_scale will auto-update on manual node update.
         self.materialContext.f3d_mat.scale_autoprop = False
+        self.draw_layer_prop: str | None = None
+        self.vertOverride: type[F3DVert] = F3DVert
         self.initContext()
 
     # This is separate as we want to call __init__ in clearGeometry, but don't want same behaviour for child classes
@@ -495,7 +170,7 @@ class F3DContext:
 
         # This macro has all the tile setting properties, so we reuse it
         self.tileSettings: list[DPSetTile] = [
-            DPSetTile("G_IM_FMT_RGBA", "G_IM_SIZ_16b", 5, 0, i, 0, [False, False], 0, 0, [False, False], 0, 0)
+            DPSetTile("G_IM_FMT_RGBA", "G_IM_SIZ_16b", 5, 0, i, 0, (False, False), 0, 0, (False, False), 0, 0)
             for i in range(8)
         ]
         self.tileSizes: list[DPSetTileSize] = [DPSetTileSize(i, 0, 0, 32, 32) for i in range(8)]
@@ -511,7 +186,7 @@ class F3DContext:
         # data for Mesh.from_pydata, list of BufferVertex tuples
         # use BufferVertex to also form uvs / normals / colors
         self.verts: list[F3DVert] = []
-        self.limbGroups: dict[str, list[int]] = {}  # dict of groupName : vertex indices
+        self.limbGroups: dict[str, list[int]] = defaultdict(list)  # dict of groupName : vertex indices
 
         self.lights: Lights = Lights("lights_context", self.f3d)
 
@@ -540,6 +215,8 @@ class F3DContext:
         savedTlutAppliedTextures = self.tlutAppliedTextures
         savedImagesDontApplyTlut = self.imagesDontApplyTlut
         savedLightData = self.lightData
+        savedMatrixData = self.matrixData
+        savedLimbToBoneName = self.limbToBoneName
 
         self.initContext()
 
@@ -548,6 +225,8 @@ class F3DContext:
         self.tlutAppliedTextures = savedTlutAppliedTextures
         self.imagesDontApplyTlut = savedImagesDontApplyTlut
         self.lightData = savedLightData
+        self.matrixData = savedMatrixData
+        self.limbToBoneName = savedLimbToBoneName
 
     def clearMaterial(self):
         mat = self.mat()
@@ -574,7 +253,7 @@ class F3DContext:
         self.tmemDict = {}
 
         self.tileSettings = [
-            DPSetTile("G_IM_FMT_RGBA", "G_IM_SIZ_16b", 5, 0, i, 0, [False, False], 0, 0, [False, False], 0, 0)
+            DPSetTile("G_IM_FMT_RGBA", "G_IM_SIZ_16b", 5, 0, i, 0, (False, False), 0, 0, (False, False), 0, 0)
             for i in range(8)
         ]
 
@@ -632,37 +311,9 @@ class F3DContext:
         else:
             self.currentTransformName = name
 
-    def getTransformedVertex(self, index: int):
-        bufferVert = self.vertexBuffer[index]
-
-        # NOTE: The groupIndex here does NOT correspond to a vertex group, but to the name of the limb (c variable)
-        matrixName = bufferVert.groupIndex
-        if matrixName in self.matrixData:
-            transform = self.matrixData[matrixName]
-        else:
-            print(self.matrixData)
-            raise PluginError("Transform matrix not specified for " + matrixName)
-
-        mat = self.mat()
-        f3dVert = bufferVert.f3dVert
-        position = transform @ Vector(f3dVert.position)
-        if mat.tex0.tex is not None:
-            texDimensions = mat.tex0.tex.size
-        elif mat.tex0.use_tex_reference:
-            texDimensions = mat.tex0.tex_reference_size
-        elif mat.tex1.tex is not None:
-            texDimensions = mat.tex1.tex.size
-        elif mat.tex1.use_tex_reference:
-            texDimensions = mat.tex1.tex_reference_size
-        else:
-            texDimensions = [32, 32]
-
-        uv = [convertF3DUV(f3dVert.uv[i], texDimensions[i]) for i in range(2)]
-        uv[1] = 1 - uv[1]
-
-        has_rgb, has_normal, has_packed_normals = getRgbNormalSettings(self.mat())
-        rgb = Vector([v / 0xFF for v in f3dVert.rgb]) if has_rgb else Vector([1.0, 1.0, 1.0])
-        alpha = f3dVert.alpha / 0xFF
+    def transformNormal(
+        self, has_normal: bool, has_packed_normals: bool, f3dVert: F3DVert, transform: Matrix
+    ) -> Vector:
         normal = Vector([0.0, 0.0, 0.0])  # Zero normal makes normals_split_custom_set use auto
         if has_normal:
             if has_packed_normals:
@@ -670,9 +321,49 @@ class F3DContext:
             else:
                 normal = Vector([v - 0x100 if v >= 0x80 else v for v in f3dVert.rgb]).normalized()
             normal = (transform.inverted().transposed() @ normal).normalized()
+        return normal
+
+    def getVertexTransforms(
+        self, bufferVert: BufferVertex, has_normal: bool, has_packed_normals: bool
+    ) -> tuple[Vector, Vector]:
+        # NOTE: The groupIndex here does NOT correspond to a vertex group, but to the name of the limb (c variable)
+        matrixName = bufferVert.groupIndex
+        if matrixName in self.matrixData:
+            transform = self.matrixData[matrixName]
+        else:
+            print(self.matrixData)
+            raise PluginError("Transform matrix not specified for " + str(matrixName))
+
+        f3dVert = bufferVert.f3dVert
+        position = transform @ Vector(f3dVert.position)
+        normal = self.transformNormal(has_normal, has_packed_normals, f3dVert, transform)
+
+        return position, normal
+
+    def convertVertexValues(self, mat: F3DMaterialProperty, has_rgb: bool, f3dVert: F3DVert):
+        uv = convertF3DUV(mat, f3dVert)
+        rgb = Vector([v / 0xFF for v in f3dVert.rgb]) if has_rgb else Vector([1.0, 1.0, 1.0])
+        alpha = f3dVert.alpha / 0xFF
+
+        return uv, rgb, alpha
+
+    def getTransformedVertex(self, index: int) -> BufferVertex:
+        bufferVert = self.vertexBuffer[index]
+
+        if bufferVert is None:
+            raise PluginError("Vertex Buffer is empty.")
+
+        mat = self.mat()
+        has_rgb, has_normal, has_packed_normals = getRgbNormalSettings(mat)
+        position, normal = self.getVertexTransforms(bufferVert, has_normal, has_packed_normals)
+        uv, rgb, alpha = self.convertVertexValues(mat, has_rgb, bufferVert.f3dVert)
 
         # NOTE: The groupIndex here does NOT correspond to a vertex group, but to the name of the limb (c variable)
         return BufferVertex(F3DVert(position, uv, rgb, normal, alpha), bufferVert.groupIndex, bufferVert.materialIndex)
+
+    def updateBuffer(self, count, start, vertexData, vertexDataOffset):
+        for i in range(count):
+            self.vertexBuffer[start + i] = BufferVertex(vertexData[vertexDataOffset + i], self.currentTransformName, 0)
 
     def addVertices(self, num, start, vertexDataName, vertexDataOffset):
         vertexData = self.vertexData[vertexDataName]
@@ -696,8 +387,18 @@ class F3DContext:
                 f"{vertexDataName} is of size {len(vertexData)}, "
                 f"attemped read from ({vertexDataOffset}, {vertexDataOffset + count})"
             )
-        for i in range(count):
-            self.vertexBuffer[start + i] = BufferVertex(vertexData[vertexDataOffset + i], self.currentTransformName, 0)
+
+        self.updateBuffer(count, start, vertexData, vertexDataOffset)
+
+    def processLimbGroups(self, verts: list[BufferVertex]) -> None:
+        for i in range(len(verts)):
+            vert = verts[i]
+
+            # NOTE: The groupIndex here does NOT correspond to a vertex group, but to the name of the limb (c variable)
+            if vert.groupIndex not in self.limbGroups:
+                self.limbGroups[vert.groupIndex] = []
+            self.limbGroups[vert.groupIndex].append(len(self.verts) + i)
+        self.verts.extend([vert.f3dVert for vert in verts])
 
     def addTriangle(self, indices, dlData):
         if self.materialChanged:
@@ -727,14 +428,8 @@ class F3DContext:
         # 	verts[0].groupIndex != verts[2].groupIndex or\
         # 	verts[2].groupIndex != verts[1].groupIndex:
         # 	return
-        for i in range(len(verts)):
-            vert = verts[i]
 
-            # NOTE: The groupIndex here does NOT correspond to a vertex group, but to the name of the limb (c variable)
-            if vert.groupIndex not in self.limbGroups:
-                self.limbGroups[vert.groupIndex] = []
-            self.limbGroups[vert.groupIndex].append(len(self.verts) + i)
-        self.verts.extend([vert.f3dVert for vert in verts])
+        self.processLimbGroups(verts)
 
         for i in range(int(len(indices) / 3)):
             self.triMatIndices.append(self.lastMaterialIndex)
@@ -842,16 +537,22 @@ class F3DContext:
         else:
             return getattr(self.f3d, self.f3d.IM_SIZ[size] + suffix)
 
-    def getImagePathFromInclude(self, path):
+    def getImagePathFromInclude(self, path, skip_base_path: bool = False):
         if self.basePath is None:
             raise PluginError("Cannot load texture from " + path + " without any provided base path.")
 
         imagePathRelative = path[:-5] + "png"
+
+        # OoT already got the full path so no need to do that
+        if skip_base_path:
+            return imagePathRelative
+
         imagePath = os.path.join(self.basePath, imagePathRelative)
 
         # handle custom imports, where relative paths don't make sense
         if not os.path.exists(imagePath):
             imagePath = os.path.join(self.basePath, os.path.basename(imagePathRelative))
+
         return imagePath
 
     def getVTXPathFromInclude(self, path):
@@ -1358,7 +1059,18 @@ class F3DContext:
         self.tmemDict[tileSettings.tmem] = self.currentTextureName
         self.materialChanged = True
 
+    def get_file_macro_value(self, macro: str, filedata: str):
+        match = re.search(rf"#\s*define\s+{macro}\s+([0-9a-fA-FxX]*)", filedata, re.DOTALL)
+        assert match is not None, f"match is null for {macro}"
+        return match.group(1)
+
     def loadMultiBlock(self, params: "list[str | int]", dlData: str, is4bit: bool):
+        # handles OoT's macros
+        if "WIDTH" in params[5]:
+            params[5] = self.get_file_macro_value(params[5], dlData)
+        if "HEIGHT" in params[6]:
+            params[6] = self.get_file_macro_value(params[6], dlData)
+
         width = math_eval(params[5], self.f3d)
         height = math_eval(params[6], self.f3d)
         siz = params[4]
@@ -1527,6 +1239,23 @@ class F3DContext:
         if invalidIndicesDetected:
             print("Invalid LUT Indices detected.")
 
+    def getVertexDataStart(self, vertexDataParam: str, f3d: F3D):
+        matchResult = re.search(r"\&?([A-Za-z0-9\_]*)\s*(\[([^\]]*)\])?\s*(\+(.*))?", vertexDataParam)
+        if matchResult is None:
+            raise PluginError("SPVertex param " + vertexDataParam + " is malformed.")
+
+        offset = 0
+
+        if matchResult.group(3):
+            offset += math_eval(matchResult.group(3), f3d)
+        if matchResult.group(5):
+            offset += math_eval(matchResult.group(5), f3d)
+
+        return matchResult.group(1), offset
+
+    def getVertexSegmentData(self, segment: str, count: str, start: str, vertOverride: type[F3DVert] = F3DVert) -> None:
+        raise NotImplementedError(f"Importing vertices from segments is not supported. Vertex List: {segment}")
+
     def processCommands(self, dlData: str, dlName: str, dlCommands: "list[ParsedMacro]"):
         callStack = [F3DParsedCommands(dlName, dlCommands, 0)]
         while len(callStack) > 0:
@@ -1540,8 +1269,10 @@ class F3DContext:
 
             # print(command.name + " " + str(command.params))
             if command.name == "gsSPVertex":
-                vertexDataName, vertexDataOffset = getVertexDataStart(command.params[0], self.f3d)
-                parseVertexData(dlData, vertexDataName, self)
+                vertexDataName, vertexDataOffset = self.getVertexDataStart(command.params[0], self.f3d)
+                if vertexDataName.lower().startswith("0x"):
+                    self.getVertexSegmentData(vertexDataName, command.params[1], command.params[2])
+                parseVertexData(dlData, vertexDataName, self, self.vertOverride)
                 self.addVertices(command.params[1], command.params[2], vertexDataName, vertexDataOffset)
             elif command.name == "gsSPMatrix":
                 self.setCurrentTransform(command.params[0], command.params[1])
@@ -1577,7 +1308,7 @@ class F3DContext:
                 rdp_settings: "RDPSettings" = mat.rdp_settings
 
                 if command.name == "gsSPClipRatio":
-                    rdp_settings.clip_ratio = math_eval(command.params[0], self.f3d)
+                    rdp_settings.clip_ratio = int(command.params[0].removeprefix("FRUSTRATIO_"))
                 elif command.name == "gsSPNumLights":
                     self.numLights = self.getLightCount(command.params[0])
                 elif command.name == "gsSPLight":
@@ -1818,8 +1549,13 @@ class F3DContext:
         else:
             raise PluginError("Attempting to delete material context that is None.")
 
+    def createVertexGroups(self, obj: bpy.types.Object) -> None:
+        for groupName, indices in self.limbGroups.items():
+            group = obj.vertex_groups.new(name=self.limbToBoneName[groupName])
+            group.add(indices, 1, "REPLACE")
+
     # if deleteMaterialContext is False, then manually call self.deleteMaterialContext() later.
-    def createMesh(self, obj, removeDoubles, importNormals, callDeleteMaterialContext: bool):
+    def createMesh(self, obj: bpy.types.Object, removeDoubles, importNormals, callDeleteMaterialContext: bool):
         mesh = obj.data
         if len(self.verts) % 3 != 0:
             print(len(self.verts))
@@ -1836,12 +1572,12 @@ class F3DContext:
         # else:
 
         if importNormals:
-            mesh.use_auto_smooth = True
+            # Changed in Blender 4.1: "Meshes now always use custom normals if they exist." (and use_auto_smooth was removed)
+            if bpy.app.version < (4, 1, 0):
+                mesh.use_auto_smooth = True
             mesh.normals_split_custom_set([f3dVert.normal for f3dVert in self.verts])
 
-        for groupName, indices in self.limbGroups.items():
-            group = obj.vertex_groups.new(name=self.limbToBoneName[groupName])
-            group.add(indices, 1, "REPLACE")
+        self.createVertexGroups(obj)
 
         for i in range(len(mesh.polygons)):
             mesh.polygons[i].material_index = self.triMatIndices[i]
@@ -1855,19 +1591,30 @@ class F3DContext:
             # There will be one loop for every vertex
             uv_layer[i].uv = self.verts[i].uv
 
-        color_layer = mesh.vertex_colors.new(name="Col").data
-        for i in range(len(mesh.loops)):
-            color_layer[i].color = self.verts[i].rgb.to_4d()
+        # The mesh.vertex_colors API is deprecated since Blender 3.2,
+        # and its usage by fast64 here breaks in Blender 5.1 somehow.
+        # (can't replicate in simple cases)
+        if bpy.app.version < (3, 2, 0):
+            color_layer = mesh.vertex_colors.new(name="Col").data
+            for i in range(len(mesh.loops)):
+                color_layer[i].color = self.verts[i].rgb.to_4d()
 
-        alpha_layer = mesh.vertex_colors.new(name="Alpha").data
-        for i in range(len(mesh.loops)):
-            alpha_layer[i].color = [self.verts[i].alpha] * 3 + [1]
+            alpha_layer = mesh.vertex_colors.new(name="Alpha").data
+            for i in range(len(mesh.loops)):
+                alpha_layer[i].color = [self.verts[i].alpha] * 3 + [1]
+        else:
+            col_attr = mesh.color_attributes.new("Col", "BYTE_COLOR", "CORNER")
+            for i in range(len(mesh.loops)):
+                col_attr.data[i].color = (*self.verts[i].rgb, 1)
+
+            alpha_attr = mesh.color_attributes.new("Alpha", "BYTE_COLOR", "CORNER")
+            for i in range(len(mesh.loops)):
+                a = self.verts[i].alpha
+                alpha_attr.data[i].color = (a, a, a, 1)
 
         if bpy.context.mode != "OBJECT":
             bpy.ops.object.mode_set(mode="OBJECT")
-        bpy.ops.object.select_all(action="DESELECT")
-        obj.select_set(True)
-        bpy.context.view_layer.objects.active = obj
+        selectSingleObject(obj)
 
         for material in self.materials:
             obj.data.materials.append(material)
@@ -1892,6 +1639,32 @@ class F3DContext:
             self.deleteMaterialContext()
 
 
+def convertF3DUV(mat, vertex):
+    if mat.tex0.tex is not None:
+        texDimensions = mat.tex0.tex.size
+    elif mat.tex0.use_tex_reference:
+        texDimensions = mat.tex0.tex_reference_size
+    elif mat.tex1.tex is not None:
+        texDimensions = mat.tex1.tex.size
+    elif mat.tex1.use_tex_reference:
+        texDimensions = mat.tex1.tex_reference_size
+    else:
+        texDimensions = [32, 32]
+
+    def convert(value, maxSize):
+        try:
+            valueBytes = int.to_bytes(round(value), 2, "big", signed=True)
+        except OverflowError:
+            valueBytes = int.to_bytes(round(value), 2, "big", signed=False)
+
+        return ((int.from_bytes(valueBytes, "big", signed=True) / 32) + 0.5) / (maxSize if maxSize > 0 else 1)
+
+    uv = [convert(vertex.uv[i], texDimensions[i]) for i in range(2)]
+    uv[1] = 1 - uv[1]
+
+    return uv
+
+
 class ParsedMacro:
     def __init__(self, name: str, params: "list[str]"):
         self.name = name
@@ -1912,7 +1685,6 @@ def parseF3D(
     transformMatrix: mathutils.Matrix,
     limbName: str,
     boneName: str,
-    drawLayerPropName: str,
     drawLayer: str,
     f3dContext: F3DContext,
     callClearMaterial: bool,
@@ -1920,7 +1692,8 @@ def parseF3D(
     f3dContext.matrixData[limbName] = transformMatrix
     f3dContext.setCurrentTransform(limbName)
     f3dContext.limbToBoneName[limbName] = boneName
-    setattr(f3dContext.mat().draw_layer, drawLayerPropName, drawLayer)
+    if f3dContext.draw_layer_prop is not None:
+        setattr(f3dContext.mat().draw_layer, f3dContext.draw_layer_prop, drawLayer)
 
     # vertexGroup = getOrMakeVertexGroup(obj, boneName)
     # groupIndex = vertexGroup.index
@@ -1941,6 +1714,9 @@ def parseDLData(dlData: str, dlName: str):
 
     dlCommandData = matchResult.group(1)
 
+    if "#include" in dlCommandData:
+        dlCommandData = get_include_data(dlCommandData, strip=True)
+
     # recursive regex not available in re
     # dlCommands = [(match.group(1), [param.strip() for param in match.group(2).split(",")]) for match in \
     # 	re.findall('(gs[A-Za-z0-9\_]*)\(((?>[^()]|(?R))*)\)', dlCommandData, re.DOTALL)]
@@ -1949,21 +1725,9 @@ def parseDLData(dlData: str, dlName: str):
     return dlCommands
 
 
-def getVertexDataStart(vertexDataParam: str, f3d: F3D):
-    matchResult = re.search(r"\&?([A-Za-z0-9\_]*)\s*(\[([^\]]*)\])?\s*(\+(.*))?", vertexDataParam)
-    if matchResult is None:
-        raise PluginError("SPVertex param " + vertexDataParam + " is malformed.")
-
-    offset = 0
-    if matchResult.group(3):
-        offset += math_eval(matchResult.group(3), f3d)
-    if matchResult.group(5):
-        offset += math_eval(matchResult.group(5), f3d)
-
-    return matchResult.group(1), offset
-
-
-def parseVertexData(dlData: str, vertexDataName: str, f3dContext: F3DContext):
+def parseVertexData(
+    dlData: str, vertexDataName: str, f3dContext: F3DContext, vertOverride: type[F3DVert] = F3DVert
+) -> list[F3DVert]:
     if vertexDataName in f3dContext.vertexData:
         return f3dContext.vertexData[vertexDataName]
 
@@ -1977,6 +1741,8 @@ def parseVertexData(dlData: str, vertexDataName: str, f3dContext: F3DContext):
     pathMatch = re.search(r'\#include\s*"([^"]*)"', data)
     if pathMatch is not None:
         path = pathMatch.group(1)
+        if bpy.context.scene.gameEditorMode in {"OOT", "MM"}:
+            path = str(oot_get_assets_path(path, check_exists=False))
         data = readFile(f3dContext.getVTXPathFromInclude(path))
 
     f3d = f3dContext.f3d
@@ -1990,7 +1756,7 @@ def parseVertexData(dlData: str, vertexDataName: str, f3dContext: F3DContext):
                 # A format without the flag / packed normal
                 values = values[0:3] + [0] + values[3:9]
             vertexData.append(
-                F3DVert(
+                vertOverride(
                     Vector(values[0:3]),
                     Vector(values[4:6]),
                     Vector(values[6:9]),
@@ -2064,7 +1830,9 @@ def CI4toRGBA32(value):
 
 def parseTextureData(dlData, textureName, f3dContext, imageFormat, imageSize, width, isLUT, f3d):
     matchResult = re.search(
-        r"([A-Za-z0-9\_]+)\s*" + re.escape(textureName) + r"\s*\[\s*[0-9a-fA-Fx]*\s*\]\s*=\s*\{([^\}]*)\s*\}\s*;\s*",
+        r"([A-Za-z0-9\_]+)\s*"
+        + re.escape(textureName)
+        + r"\s*\[\s*[0-9a-zA-Z_\(\),\s]*\s*\]\s*=\s*\{([^\}]*)\s*\}\s*;\s*",
         dlData,
         re.DOTALL,
     )
@@ -2079,7 +1847,10 @@ def parseTextureData(dlData, textureName, f3dContext, imageFormat, imageSize, wi
     pathMatch = re.search(r'\#include\s*"(.*?)"', data, re.DOTALL)
     if pathMatch is not None:
         path = pathMatch.group(1)
-        originalImage = bpy.data.images.load(f3dContext.getImagePathFromInclude(path))
+        is_oot = bpy.context.scene.gameEditorMode in {"OOT", "MM"}
+        if is_oot:
+            path = str(oot_get_assets_path(path, check_exists=False))
+        originalImage = bpy.data.images.load(f3dContext.getImagePathFromInclude(path, is_oot))
         image = originalImage.copy()
         image.pack()
         image.filepath = ""
@@ -2204,13 +1975,11 @@ def parseMacroList(data: str):
 
 
 def parseMacroArgs(data: str):
-    end = 0
     start = 0
     params: "list[str]" = []
     parenthesesCount = 0
 
-    while end < len(data) - 1:
-        end += 1
+    for end in range(len(data)):
         if data[end] == "(":
             parenthesesCount += 1
         elif data[end] == ")":
@@ -2236,24 +2005,41 @@ def getImportData(filepaths):
 
 
 def parseMatrices(sceneData: str, f3dContext: F3DContext, importScale: float = 1):
-    for match in re.finditer(rf"Mtx\s*([a-zA-Z0-9\_]+)\s*=\s*\{{(.*?)\}}\s*;", sceneData, flags=re.DOTALL):
-        name = "&" + match.group(1)
-        values = [hexOrDecInt(value.strip()) for value in match.group(2).split(",") if value.strip() != ""]
-        trueValues = []
-        for n in range(8):
-            valueInt = int.from_bytes(values[n].to_bytes(4, "big", signed=True), "big", signed=False)
-            valueFrac = int.from_bytes(values[n + 8].to_bytes(4, "big", signed=True), "big", signed=False)
-            int1 = values[n] >> 16
-            int2 = int.from_bytes((valueInt & (2**16 - 1)).to_bytes(2, "big", signed=False), "big", signed=True)
-            frac1 = valueFrac >> 16
-            frac2 = valueFrac & (2**16 - 1)
-            trueValues.append(int1 + (frac1 / (2**16)))
-            trueValues.append(int2 + (frac2 / (2**16)))
+    finditer = list(re.finditer(rf"Mtx\s*([a-zA-Z0-9\_]+)\s*=\s*\{{(.*?)\}}\s*;", sceneData, flags=re.DOTALL))
 
+    # newer assets system
+    if len(finditer) == 0:
+        finditer = list(re.finditer(r"Mtx\s*([a-zA-Z0-9\_]+)\s*=\s*(.*?)\s*;", sceneData, flags=re.DOTALL))
+
+    for match in finditer:
+        name = "&" + match.group(1)
+        data = match.group(2)
         matrix = mathutils.Matrix()
-        for i in range(4):
-            for j in range(4):
-                matrix[j][i] = trueValues[i * 4 + j]
+
+        if "#include" in data:
+            match = re.search(r".*\((.*?)\)", get_include_data(data, strip=True), re.DOTALL | re.MULTILINE)
+            assert match is not None
+            raw_matrix = match.group(1).split(",")
+            for i in range(4):
+                for j in range(4):
+                    matrix[i][j] = float(raw_matrix[i * 4 + j].removesuffix("f"))
+        else:
+            values = [hexOrDecInt(value.strip()) for value in data.split(",") if value.strip() != ""]
+
+            trueValues = []
+            for n in range(8):
+                valueInt = int.from_bytes(values[n].to_bytes(4, "big", signed=True), "big", signed=False)
+                valueFrac = int.from_bytes(values[n + 8].to_bytes(4, "big", signed=True), "big", signed=False)
+                int1 = values[n] >> 16
+                int2 = int.from_bytes((valueInt & (2**16 - 1)).to_bytes(2, "big", signed=False), "big", signed=True)
+                frac1 = valueFrac >> 16
+                frac2 = valueFrac & (2**16 - 1)
+                trueValues.append(int1 + (frac1 / (2**16)))
+                trueValues.append(int2 + (frac2 / (2**16)))
+
+            for i in range(4):
+                for j in range(4):
+                    matrix[j][i] = trueValues[i * 4 + j]
 
         f3dContext.addMatrix(name, mathutils.Matrix.Scale(importScale, 4) @ matrix)
 
@@ -2272,10 +2058,9 @@ def importMeshC(
     obj = bpy.data.objects.new(name + "_mesh", mesh)
     bpy.context.collection.objects.link(obj)
 
-    f3dContext.mat().draw_layer.oot = drawLayer
     transformMatrix = mathutils.Matrix.Scale(1 / scale, 4)
 
-    parseF3D(data, name, transformMatrix, name, name, "oot", drawLayer, f3dContext, True)
+    parseF3D(data, name, transformMatrix, name, name, drawLayer, f3dContext, True)
     f3dContext.createMesh(obj, removeDoubles, importNormals, callClearMaterial)
 
     applyRotation([obj], math.radians(-90), "X")

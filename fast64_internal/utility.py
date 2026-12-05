@@ -1,19 +1,55 @@
-import bpy, random, string, os, math, traceback, re, os, mathutils, ast, operator
+from pathlib import Path
+import bpy, random, string, os, math, traceback, re, os, mathutils, ast, operator, inspect
 from math import pi, ceil, degrees, radians, copysign
 from mathutils import *
-from .utility_anim import *
-from typing import Callable, Iterable, Any, Tuple, Union
-from bpy.types import UILayout
+
+from typing import Callable, Iterable, Any, Optional, Tuple, TypeVar, Union
+from bpy.types import UILayout, Scene, World, Object
+from bpy.props import FloatVectorProperty
 
 CollectionProperty = Any  # collection prop as defined by using bpy.props.CollectionProperty
 
 
 class PluginError(Exception):
-    pass
+    # arguments for exception processing
+    exc_halt = "exc_halt"
+    exc_warn = "exc_warn"
+
+    """
+    because exceptions generally go through multiple funcs
+    and layers, the easiest way to check if we have an exception
+    of a certain type is to check for our input string
+    """
+
+    @classmethod
+    def check_exc_warn(self, exc):
+        for arg in exc.args:
+            if type(arg) is str and self.exc_warn in arg:
+                return True
+        return False
 
 
 class VertexWeightError(PluginError):
     pass
+
+
+class Matrix4x4Property(bpy.types.PropertyGroup):  # blender's matrix subtype is broken :))))
+    row0: FloatVectorProperty(size=4, default=(1, 0, 0, 0))
+    row1: FloatVectorProperty(size=4, default=(0, 1, 0, 0))
+    row2: FloatVectorProperty(size=4, default=(0, 0, 1, 0))
+    row3: FloatVectorProperty(size=4, default=(0, 0, 0, 1))
+
+    def to_matrix(self):
+        return mathutils.Matrix((tuple(self.row0), tuple(self.row1), tuple(self.row2), tuple(self.row3)))
+
+    def from_matrix(self, matrix: mathutils.Matrix):
+        for i in range(4):
+            setattr(self, f"row{i}", tuple(matrix[i]))
+
+    def draw_props(self, layout: UILayout):
+        layout.label(text="Row: → | Column: ↓", icon="INFO")
+        for i in range(4):
+            layout.row().prop(self, f"row{i}", text="")
 
 
 # default indentation to use when writing to decomp files
@@ -24,7 +60,11 @@ sm64BoneUp = Vector([1, 0, 0])
 
 transform_mtx_blender_to_n64 = lambda: Matrix(((1, 0, 0, 0), (0, 0, 1, 0), (0, -1, 0, 0), (0, 0, 0, 1)))
 
-yUpToZUp = mathutils.Quaternion((1, 0, 0), math.radians(90.0)).to_matrix().to_4x4()
+y_up_to_z_up = mathutils.Quaternion((1, 0, 0), math.radians(90.0))
+yUpToZUp = y_up_to_z_up.to_matrix().to_4x4()
+
+z_up_to_y_up = mathutils.Quaternion((1, 0, 0), math.radians(-90.0))
+z_up_to_y_up_matrix = z_up_to_y_up.to_matrix().to_4x4()
 
 axis_enums = [
     ("X", "X", "X"),
@@ -33,22 +73,29 @@ axis_enums = [
     ("-Y", "-Y", "-Y"),
 ]
 
-enumExportType = [
-    ("C", "C", "C"),
-    ("Binary", "Binary", "Binary"),
-    ("Insertable Binary", "Insertable Binary", "Insertable Binary"),
-]
-
 enumExportHeaderType = [
     # ('None', 'None', 'Headers are not written'),
     ("Actor", "Actor Data", "Headers are written to a group in actors/"),
     ("Level", "Level Data", "Headers are written to a specific level in levels/"),
 ]
 
-enumCompressionFormat = [
-    ("mio0", "MIO0", "MIO0"),
-    ("yay0", "YAY0", "YAY0"),
-]
+# bpy.context.mode returns the keys here, while the values are required by bpy.ops.object.mode_set
+CONTEXT_MODE_TO_MODE_SET = {
+    "PAINT_VERTEX": "VERTEX_PAINT",
+    "PAINT_WEIGHT": "WEIGHT_PAINT",
+    "PAINT_TEXTURE": "TEXTURE_PAINT",
+    "PARTICLE": "PARTICLE_EDIT",
+    "EDIT_GREASE_PENCIL": "EDIT_GPENCIL",
+}
+
+
+def get_mode_set_from_context_mode(context_mode: str):
+    if context_mode in CONTEXT_MODE_TO_MODE_SET:
+        return CONTEXT_MODE_TO_MODE_SET[context_mode]
+    elif context_mode.startswith("EDIT"):
+        return "EDIT"
+    else:
+        return context_mode
 
 
 def isPowerOf2(n):
@@ -157,13 +204,12 @@ def checkObjectReference(obj, title):
         )
 
 
-def selectSingleObject(obj: bpy.types.Object):
-    bpy.ops.object.select_all(action="DESELECT")
+def setActiveObject(obj: bpy.types.Object):
     obj.select_set(True)
     bpy.context.view_layer.objects.active = obj
 
 
-def parentObject(parent, child, keep=0):
+def parentObject(parent, child, keep=1):
     if not keep:
         child.parent = parent
         child.matrix_local = child.matrix_parent_inverse
@@ -176,6 +222,16 @@ def parentObject(parent, child, keep=0):
         bpy.ops.object.parent_set(type="OBJECT", keep_transform=True)
         parent.select_set(False)
         child.select_set(False)
+
+
+def deselectAllObjects():
+    for obj in bpy.data.objects:
+        obj.select_set(False)
+
+
+def selectSingleObject(obj: bpy.types.Object):
+    deselectAllObjects()
+    setActiveObject(obj)
 
 
 def getFMeshName(vertexGroup, namePrefix, drawLayer, isSkinned):
@@ -219,10 +275,22 @@ def create_collection(parent: bpy.types.Collection, name: str):
     return col
 
 
-def copyPropertyCollection(oldProp, newProp):
-    newProp.clear()
-    for item in oldProp:
-        newItem = newProp.add()
+def getBoneIndexFromGroupIndex(obj: bpy.types.Object, armature: bpy.types.Armature, index: int) -> int:
+    group = obj.vertex_groups[index]
+    groupName = group.name
+    boneIndex = armature.bones.find(groupName)
+
+    if boneIndex == -1:
+        raise PluginError(f"Bone: {groupName} not found in Armature: {armature.name}")
+    else:
+        return boneIndex
+
+
+def copyPropertyCollection(from_prop, to_prop, do_clear: bool = True):
+    if do_clear:
+        to_prop.clear()
+    for item in from_prop:
+        newItem = to_prop.add()
         if isinstance(item, bpy.types.PropertyGroup):
             copyPropertyGroup(item, newItem)
         elif type(item).__name__ == "bpy_prop_collection_idprop":
@@ -231,18 +299,18 @@ def copyPropertyCollection(oldProp, newProp):
             newItem = item
 
 
-def copyPropertyGroup(oldProp, newProp):
-    for sub_value_attr in oldProp.bl_rna.properties.keys():
+def copyPropertyGroup(from_prop, to_prop):
+    for sub_value_attr in from_prop.bl_rna.properties.keys():
         if sub_value_attr == "rna_type":
             continue
-        sub_value = getattr(oldProp, sub_value_attr)
+        sub_value = getattr(from_prop, sub_value_attr)
         if isinstance(sub_value, bpy.types.PropertyGroup):
-            copyPropertyGroup(sub_value, getattr(newProp, sub_value_attr))
+            copyPropertyGroup(sub_value, getattr(to_prop, sub_value_attr))
         elif type(sub_value).__name__ == "bpy_prop_collection_idprop":
-            newCollection = getattr(newProp, sub_value_attr)
+            newCollection = getattr(to_prop, sub_value_attr)
             copyPropertyCollection(sub_value, newCollection)
         else:
-            setattr(newProp, sub_value_attr, sub_value)
+            setattr(to_prop, sub_value_attr, sub_value)
 
 
 def get_attr_or_property(prop: dict | object, attr: str, newProp: dict | object):
@@ -257,6 +325,8 @@ def get_attr_or_property(prop: dict | object, attr: str, newProp: dict | object)
                 # change type hint to proper type
                 newPropDef: bpy.types.EnumProperty = newPropDef
                 return newPropDef.enum_items[val].identifier
+            elif "Bool" in newPropDef.bl_rna.name:  # Should be "Boolean Definition"
+                return bool(val)
         except Exception as e:
             pass
     return val
@@ -280,15 +350,19 @@ def recursiveCopyOldPropertyGroup(oldProp, newProp):
         if sub_value_attr == "rna_type":
             continue
         sub_value = get_attr_or_property(oldProp, sub_value_attr, newProp)
+        new_value = get_attr_or_property(newProp, sub_value_attr, newProp)
 
-        if isinstance(sub_value, bpy.types.PropertyGroup) or type(sub_value).__name__ in (
+        if isinstance(new_value, bpy.types.PropertyGroup) or type(new_value).__name__ in (
             "bpy_prop_collection_idprop",
             "IDPropertyGroup",
         ):
             newCollection = getattr(newProp, sub_value_attr)
             recursiveCopyOldPropertyGroup(sub_value, newCollection)
         else:
-            setattr(newProp, sub_value_attr, sub_value)
+            try:
+                setattr(newProp, sub_value_attr, sub_value)
+            except Exception as e:
+                print(e)
 
 
 def propertyCollectionEquals(oldProp, newProp):
@@ -427,27 +501,17 @@ def extendedRAMLabel(layout):
     infoBox.label(text="Extended RAM prevents crashes.")
 
 
-def checkExpanded(filepath):
-    size = os.path.getsize(filepath)
-    if size < 9000000:  # check if 8MB
-        raise PluginError(
-            "ROM at "
-            + filepath
-            + " is too small. You may be using an unexpanded ROM. You can expand a ROM by opening it in SM64 Editor or ROM Manager."
-        )
-
-
-def getPathAndLevel(customExport, exportPath, levelName, levelOption):
-    if customExport:
-        exportPath = bpy.path.abspath(exportPath)
-        levelName = levelName
+def getPathAndLevel(is_custom_export, custom_export_path, custom_level_name, level_enum):
+    if is_custom_export:
+        export_path = bpy.path.abspath(str(custom_export_path))
+        level_name = custom_level_name
     else:
-        exportPath = bpy.path.abspath(bpy.context.scene.decompPath)
-        if levelOption == "custom":
-            levelName = levelName
+        export_path = str(bpy.context.scene.fast64.sm64.abs_decomp_path)
+        if level_enum == "Custom":
+            level_name = custom_level_name
         else:
-            levelName = levelOption
-    return exportPath, levelName
+            level_name = level_enum
+    return export_path, level_name
 
 
 def findStartBones(armatureObj):
@@ -501,8 +565,9 @@ def saveDataToFile(filepath, data):
 
 
 def applyBasicTweaks(baseDir):
-    enableExtendedRAM(baseDir)
-    return
+    directory_path_checks(baseDir, "Empty directory path.")
+    if bpy.context.scene.fast64.sm64.force_extended_ram:
+        enableExtendedRAM(baseDir)
 
 
 def enableExtendedRAM(baseDir):
@@ -527,11 +592,6 @@ def enableExtendedRAM(baseDir):
         segmentFile = open(segmentPath, "w", newline="\n")
         segmentFile.write(segmentData)
         segmentFile.close()
-
-
-def writeMaterialHeaders(exportDir, matCInclude, matHInclude):
-    writeIfNotFound(os.path.join(exportDir, "src/game/materials.c"), "\n" + matCInclude, "")
-    writeIfNotFound(os.path.join(exportDir, "src/game/materials.h"), "\n" + matHInclude, "#endif")
 
 
 def writeMaterialFiles(
@@ -620,7 +680,10 @@ def cast_integer(value: int, bits: int, signed: bool):
 
 
 to_s16 = lambda x: cast_integer(round(x), 16, True)
-radians_to_s16 = lambda d: to_s16(d * 0x10000 / (2 * math.pi))
+
+
+def radians_to_s16(value: float, signed=True) -> int:
+    return cast_integer(round(value * 2**16 / (2 * math.pi)), 16, signed)
 
 
 def int_from_s16(value: int) -> int:
@@ -658,11 +721,9 @@ def highlightWeightErrors(obj, elements, elementType):
     return  # Doesn't work currently
     if bpy.context.mode != "OBJECT":
         bpy.ops.object.mode_set(mode="OBJECT")
-    bpy.ops.object.select_all(action="DESELECT")
-    obj.select_set(True)
-    bpy.context.view_layer.objects.active = obj
+    selectSingleObject(obj)
     bpy.ops.object.mode_set(mode="EDIT")
-    bpy.ops.mesh.select_all(action="DESELECT")
+    deselectAllObjects()
     bpy.ops.mesh.select_mode(type=elementType)
     bpy.ops.object.mode_set(mode="OBJECT")
     print(elements)
@@ -688,14 +749,27 @@ def checkIdentityRotation(obj, rotation, allowYaw):
         )
 
 
-def setOrigin(target, obj):
-    bpy.ops.object.select_all(action="DESELECT")
-    obj.select_set(True)
-    bpy.context.view_layer.objects.active = obj
-    bpy.ops.object.transform_apply()
-    bpy.context.scene.cursor.location = target.location
-    bpy.ops.object.origin_set(type="ORIGIN_CURSOR")
-    bpy.ops.object.select_all(action="DESELECT")
+def setOrigin(obj: bpy.types.Object, target_loc: mathutils.Vector):
+    """
+    Sets the object's origin to a new world-space location without moving the
+    object's mesh in the world.
+
+    HACK: Historically this applies all transforms to the mesh data, this is kept to prevent breaking things
+    """
+    assert obj.type == "MESH", "Object is not a mesh"
+    mesh: bpy.types.Mesh = obj.data
+
+    original_mat = obj.matrix_world.copy()
+    mesh.transform(original_mat)
+
+    target_mat = original_mat.copy()
+    target_mat.translation = target_loc
+    mesh.transform(target_mat.inverted())
+    obj.matrix_world = target_mat
+
+    delta = original_mat.translation - target_mat.translation
+    for child in obj.children_recursive:
+        child.location += delta
 
 
 def checkIfPathExists(filePath):
@@ -710,11 +784,17 @@ def makeWriteInfoBox(layout):
 
 
 def writeBoxExportType(writeBox, headerType, name, levelName, levelOption):
+    if not name:
+        writeBox.label(text="Empty actor name", icon="ERROR")
+        return
     if headerType == "Actor":
         writeBox.label(text="actors/" + toAlnum(name))
     elif headerType == "Level":
-        if levelOption != "custom":
+        if levelOption != "Custom":
             levelName = levelOption
+        if not name:
+            writeBox.label(text="Empty level name", icon="ERROR")
+            return
         writeBox.label(text="levels/" + toAlnum(levelName) + "/" + toAlnum(name))
 
 
@@ -727,11 +807,13 @@ def getExportDir(customExport, dirPath, headerType, levelName, texDir, dirName):
         elif headerType == "Level":
             dirPath = os.path.join(dirPath, "levels/" + levelName)
             texDir = "levels/" + levelName
+    elif not texDir:
+        texDir = (Path(dirPath).name / Path(dirName)).as_posix()
 
     return dirPath, texDir
 
 
-def overwriteData(headerRegex, name, value, filePath, writeNewBeforeString, isFunction):
+def overwriteData(headerRegex, name, value, filePath, writeNewBeforeString, isFunction, post_regex=""):
     if os.path.exists(filePath):
         dataFile = open(filePath, "r")
         data = dataFile.read()
@@ -740,7 +822,8 @@ def overwriteData(headerRegex, name, value, filePath, writeNewBeforeString, isFu
         matchResult = re.search(
             headerRegex
             + re.escape(name)
-            + ("\s*\((((?!\)).)*)\)\s*\{(((?!\}).)*)\}" if isFunction else "\[\]\s*=\s*\{(((?!;).)*);"),
+            + ("\s*\((((?!\)).)*)\)\s*\{(((?!\}).)*)\}" if isFunction else "\[\]\s*=\s*\{(((?!;).)*);")
+            + post_regex,
             data,
             re.DOTALL,
         )
@@ -761,40 +844,6 @@ def overwriteData(headerRegex, name, value, filePath, writeNewBeforeString, isFu
         raise PluginError(filePath + " does not exist.")
 
 
-def writeIfNotFound(filePath, stringValue, footer):
-    if os.path.exists(filePath):
-        fileData = open(filePath, "r")
-        fileData.seek(0)
-        stringData = fileData.read()
-        fileData.close()
-        if stringValue not in stringData:
-            if len(footer) > 0:
-                footerIndex = stringData.rfind(footer)
-                if footerIndex == -1:
-                    raise PluginError("Footer " + footer + " does not exist.")
-                stringData = stringData[:footerIndex] + stringValue + "\n" + stringData[footerIndex:]
-            else:
-                stringData += stringValue
-            fileData = open(filePath, "w", newline="\n")
-            fileData.write(stringData)
-        fileData.close()
-    else:
-        raise PluginError(filePath + " does not exist.")
-
-
-def deleteIfFound(filePath, stringValue):
-    if os.path.exists(filePath):
-        fileData = open(filePath, "r")
-        fileData.seek(0)
-        stringData = fileData.read()
-        fileData.close()
-        if stringValue in stringData:
-            stringData = stringData.replace(stringValue, "")
-            fileData = open(filePath, "w", newline="\n")
-            fileData.write(stringData)
-        fileData.close()
-
-
 def yield_children(obj: bpy.types.Object):
     yield obj
     if obj.children:
@@ -805,7 +854,12 @@ def yield_children(obj: bpy.types.Object):
 def store_original_mtx():
     active_obj = bpy.context.view_layer.objects.active
     for obj in yield_children(active_obj):
-        obj["original_mtx"] = obj.matrix_local
+        # negative scales produce a rotation, we need to remove that since
+        # scales will be applied to the transform for each object
+        loc, rot, _scale = obj.matrix_local.decompose()
+        obj["original_mtx"] = list(Matrix.LocRotScale(loc, rot, None))
+        loc, rot, scale = obj.matrix_world.decompose()
+        obj["original_mtx_world"] = list(Matrix.LocRotScale(loc, rot, scale))
 
 
 def rotate_bounds(bounds, mtx: mathutils.Matrix):
@@ -827,14 +881,19 @@ def scale_mtx_from_vector(scale: mathutils.Vector):
     return mathutils.Matrix.Diagonal(scale[0:3]).to_4x4()
 
 
+def attemptModifierApply(modifier):
+    try:
+        bpy.ops.object.modifier_apply(modifier=modifier.name)
+    except Exception as e:
+        print("Skipping modifier " + str(modifier.name))
+
+
 def copy_object_and_apply(obj: bpy.types.Object, apply_scale=False, apply_modifiers=False):
     if apply_scale or apply_modifiers:
         # it's a unique mesh, use object name
         obj["instanced_mesh_name"] = obj.name
 
         obj.original_name = obj.name
-        if apply_scale:
-            obj["original_mtx"] = translation_rotation_from_mtx(mathutils.Matrix(obj["original_mtx"]))
 
     obj_copy = obj.copy()
     obj_copy.data = obj_copy.data.copy()
@@ -917,18 +976,14 @@ def get_obj_temp_mesh(obj):
 def apply_objects_modifiers_and_transformations(allObjs: Iterable[bpy.types.Object]):
     # first apply modifiers so that any objects that affect each other are taken into consideration
     for selectedObj in allObjs:
-        bpy.ops.object.select_all(action="DESELECT")
-        selectedObj.select_set(True)
-        bpy.context.view_layer.objects.active = selectedObj
+        selectSingleObject(selectedObj)
 
         for modifier in selectedObj.modifiers:
             attemptModifierApply(modifier)
 
     # apply transformations now that world space changes are applied
     for selectedObj in allObjs:
-        bpy.ops.object.select_all(action="DESELECT")
-        selectedObj.select_set(True)
-        bpy.context.view_layer.objects.active = selectedObj
+        selectSingleObject(selectedObj)
 
         # cameras have no data to transform
         if selectedObj.type == "CAMERA":
@@ -942,8 +997,8 @@ def apply_objects_modifiers_and_transformations(allObjs: Iterable[bpy.types.Obje
 
 def duplicateHierarchy(obj, ignoreAttr, includeEmpties, areaIndex, include_curves=0, include_cameras=0):
     # Duplicate objects to apply scale / modifiers / linked data
-    bpy.ops.object.select_all(action="DESELECT")
-    selectMeshChildrenOnly(obj, None, includeEmpties, areaIndex, include_curves, include_cameras)
+    deselectAllObjects()
+    selectMeshChildrenOnly(obj, None, includeEmpties, areaIndex)
     obj.select_set(True)
     bpy.context.view_layer.objects.active = obj
     bpy.ops.object.duplicate()
@@ -958,9 +1013,7 @@ def duplicateHierarchy(obj, ignoreAttr, includeEmpties, areaIndex, include_curve
         for selectedObj in allObjs:
             if ignoreAttr is not None and getattr(selectedObj, ignoreAttr):
                 for child in selectedObj.children:
-                    bpy.ops.object.select_all(action="DESELECT")
-                    child.select_set(True)
-                    bpy.context.view_layer.objects.active = child
+                    selectSingleObject(child)
                     bpy.ops.object.parent_clear(type="CLEAR_KEEP_TRANSFORM")
                     selectedObj.parent.select_set(True)
                     bpy.context.view_layer.objects.active = selectedObj.parent
@@ -974,35 +1027,35 @@ def duplicateHierarchy(obj, ignoreAttr, includeEmpties, areaIndex, include_curve
         raise Exception(str(e))
 
 
-enumSM64PreInlineGeoLayoutObjects = {"Geo ASM", "Geo Branch", "Geo Displaylist", "Custom Geo Command"}
+enumSM64PreInlineGeoLayoutObjects = {"Geo ASM", "Geo Branch", "Geo Displaylist"}
 
 
-def checkIsSM64PreInlineGeoLayout(sm64_obj_type):
-    return sm64_obj_type in enumSM64PreInlineGeoLayoutObjects
+def checkIsSM64PreInlineGeoLayout(obj):
+    return obj.sm64_obj_type in enumSM64PreInlineGeoLayoutObjects
 
 
 enumSM64InlineGeoLayoutObjects = {
-    "Geo ASM",
-    "Geo Branch",
     "Geo Translate/Rotate",
     "Geo Translate Node",
     "Geo Rotation Node",
     "Geo Billboard",
     "Geo Scale",
-    "Geo Displaylist",
-    "Custom Geo Command",
 }
 
 
-def checkIsSM64InlineGeoLayout(sm64_obj_type):
-    return sm64_obj_type in enumSM64InlineGeoLayoutObjects
+def checkIsSM64InlineGeoLayout(obj):
+    return (
+        obj.sm64_obj_type in enumSM64InlineGeoLayoutObjects
+        or checkIsSM64PreInlineGeoLayout(obj)
+        or (obj.sm64_obj_type == "Custom" and obj.fast64.sm64.custom.cmd_type == "Geo")
+    )
 
 
 enumSM64EmptyWithGeolayout = {"None", "Level Root", "Area Root", "Switch"}
 
 
-def checkSM64EmptyUsesGeoLayout(sm64_obj_type):
-    return sm64_obj_type in enumSM64EmptyWithGeolayout or checkIsSM64InlineGeoLayout(sm64_obj_type)
+def checkSM64EmptyUsesGeoLayout(obj):
+    return obj.sm64_obj_type in enumSM64EmptyWithGeolayout or checkIsSM64InlineGeoLayout(obj)
 
 
 def selectMeshChildrenOnly(obj, ignoreAttr, includeEmpties, areaIndex):
@@ -1011,7 +1064,7 @@ def selectMeshChildrenOnly(obj, ignoreAttr, includeEmpties, areaIndex):
         return
     ignoreObj = ignoreAttr is not None and getattr(obj, ignoreAttr)
     isMesh = obj.type == "MESH"
-    isEmpty = obj.type == "EMPTY" and includeEmpties and checkSM64EmptyUsesGeoLayout(obj.sm64_obj_type)
+    isEmpty = obj.type == "EMPTY" and includeEmpties and checkSM64EmptyUsesGeoLayout(obj)
     if (isMesh or isEmpty) and not ignoreObj:
         obj.select_set(True)
         obj.original_name = obj.name
@@ -1045,6 +1098,8 @@ def cleanupTempMeshes():
                 del obj["instanced_mesh_name"]
             if obj.get("original_mtx"):
                 del obj["original_mtx"]
+            if obj.get("original_mtx_world"):
+                del obj["original_mtx_world"]
 
     for data in remove_data:
         data_type = type(data)
@@ -1058,7 +1113,7 @@ def combineObjects(obj, includeChildren, ignoreAttr, areaIndex):
     obj.original_name = obj.name
 
     # Duplicate objects to apply scale / modifiers / linked data
-    bpy.ops.object.select_all(action="DESELECT")
+    deselectAllObjects()
     if includeChildren:
         selectMeshChildrenOnly(obj, ignoreAttr, False, areaIndex)
     else:
@@ -1074,7 +1129,7 @@ def combineObjects(obj, includeChildren, ignoreAttr, areaIndex):
 
         apply_objects_modifiers_and_transformations(allObjs)
 
-        bpy.ops.object.select_all(action="DESELECT")
+        deselectAllObjects()
 
         # Joining causes orphan data, so we remove it manually.
         meshList = []
@@ -1087,11 +1142,9 @@ def combineObjects(obj, includeChildren, ignoreAttr, areaIndex):
         joinedObj.select_set(True)
         meshList.remove(joinedObj.data)
         bpy.ops.object.join()
-        setOrigin(obj, joinedObj)
+        setOrigin(joinedObj, obj.location)
 
-        bpy.ops.object.select_all(action="DESELECT")
-        bpy.context.view_layer.objects.active = joinedObj
-        joinedObj.select_set(True)
+        selectSingleObject(joinedObj)
 
         # Need to clear parent transform in order to correctly apply transform.
         bpy.ops.object.parent_clear(type="CLEAR_KEEP_TRANSFORM")
@@ -1151,6 +1204,17 @@ def writeInsertableFile(filepath, dataType, address_ptrs, startPtr, data):
     openfile.close()
 
 
+def quantize_color(color: mathutils.Color, bit_counts: tuple[int]):
+    """Quantize a color to the specified bit counts."""
+    assert len(color) == len(bit_counts), "Number of color channels does not match number of bit counts"
+    result = 0
+    pos = 0
+    for c, bit_count in zip(reversed(color), reversed(bit_counts)):
+        result |= round(c * (2**bit_count - 1)) << pos
+        pos += bit_count
+    return result
+
+
 def colorTo16bitRGBA(color):
     r = int(round(color[0] * 31))
     g = int(round(color[1] * 31))
@@ -1168,20 +1232,34 @@ def getDirectionGivenAppVersion():
         return 1
 
 
-def applyRotation(objList, angle, axis):
-    bpy.context.scene.tool_settings.use_transform_data_origin = False
-    bpy.context.scene.tool_settings.use_transform_pivot_point_align = False
-    bpy.context.scene.tool_settings.use_transform_skip_children = False
+def applyRotation(objs: Iterable[Object], angle: float, axis: str):
+    """Each object will only apply this rotation once"""
+    rot_mat = Matrix.Rotation(angle, 4, axis).inverted()
 
-    bpy.ops.object.select_all(action="DESELECT")
-    for obj in objList:
-        obj.select_set(True)
-    bpy.context.view_layer.objects.active = objList[0]
+    objs = set(objs)
+    for obj in objs:
+        # rotate object
+        obj.matrix_world = rot_mat @ obj.matrix_world
+        bpy.context.view_layer.update()
 
-    direction = getDirectionGivenAppVersion()
+        original_basis = obj.matrix_basis.copy()
+        local_loc = original_basis.translation.copy()
 
-    bpy.ops.transform.rotate(value=direction * angle, orient_axis=axis, orient_type="GLOBAL")
-    bpy.ops.object.transform_apply(location=False, rotation=True, scale=True, properties=False)
+        bake_matrix = original_basis.copy()
+        # don´t apply translation to the mesh
+        bake_matrix.translation = (0, 0, 0)
+        obj.matrix_basis = Matrix.Translation(local_loc)
+
+        # apply transformations
+        if obj.data is not None:
+            if hasattr(obj.data, "transform"):
+                obj.data.transform(bake_matrix)
+            if hasattr(obj.data, "update"):
+                obj.data.update()
+
+        for child in obj.children:  # apply the same matrix we applied to the mesh to the children's transforms
+            child.matrix_local = bake_matrix @ child.matrix_local
+        bpy.context.view_layer.update()
 
 
 def doRotation(angle, axis):
@@ -1250,7 +1328,86 @@ def multilineLabel(layout: UILayout, text: str, icon: str = "NONE"):
         r.scale_y = 0.75
 
 
-def toAlnum(name, exceptions=[]):
+def draw_and_check_tab(
+    layout: UILayout, data, proprety: str, text: Optional[str] = None, icon: Optional[str] = None
+) -> bool:
+    row = layout.row(align=True)
+    tab = getattr(data, proprety)
+    tria_icon = "TRIA_DOWN" if tab else "TRIA_RIGHT"
+    if icon is not None:
+        row.prop(data, proprety, icon=tria_icon, text="")
+    row.prop(data, proprety, icon=tria_icon if icon is None else icon, text=text)
+    if tab:
+        layout.separator()
+    return tab
+
+
+def run_and_draw_errors(layout: UILayout, func, *args):
+    try:
+        func(*args)
+        return True
+    except Exception as e:
+        multilineLabel(layout.box(), str(e), "ERROR")
+        return False
+
+
+def path_checks(path: str, empty="Empty path.", doesnt_exist="Path {}does not exist.", include_path=True):
+    path_in_error = f'"{path}" ' if include_path else ""
+    if path == "":
+        raise PluginError(empty)
+    elif not os.path.exists(path):
+        raise FileNotFoundError(doesnt_exist.format(path_in_error))
+
+
+def path_ui_warnings(layout: bpy.types.UILayout, path: str, empty="Empty path.", doesnt_exist="Path does not exist."):
+    return run_and_draw_errors(layout, path_checks, path, empty, doesnt_exist, False)
+
+
+def directory_path_checks(
+    path: str,
+    empty="Empty path.",
+    doesnt_exist="Directory {}does not exist.",
+    not_a_directory="Path {}is not a folder.",
+    include_path=True,
+):
+    path_checks(path, empty, doesnt_exist, include_path)
+    if not os.path.isdir(path):
+        raise NotADirectoryError(not_a_directory.format(f'"{path}" ' if include_path else ""))
+
+
+def directory_ui_warnings(
+    layout: bpy.types.UILayout,
+    path: str,
+    empty="Empty path.",
+    doesnt_exist="Directory does not exist.",
+    not_a_directory="Path is not a folder.",
+):
+    return run_and_draw_errors(layout, directory_path_checks, path, empty, doesnt_exist, not_a_directory, False)
+
+
+def filepath_checks(
+    path: str,
+    empty="Empty path.",
+    doesnt_exist="File {}does not exist.",
+    not_a_file="Path {}is not a file.",
+    include_path=True,
+):
+    path_checks(path, empty, doesnt_exist, include_path)
+    if not os.path.isfile(path):
+        raise IsADirectoryError(not_a_file.format(f'"{path}" ' if include_path else ""))
+
+
+def filepath_ui_warnings(
+    layout: bpy.types.UILayout,
+    path: str,
+    empty="Empty path.",
+    doesnt_exist="File does not exist.",
+    not_a_file="Path is not a file.",
+):
+    return run_and_draw_errors(layout, filepath_checks, path, empty, doesnt_exist, not_a_file, False)
+
+
+def toAlnum(name: str, exceptions=[]):
     if name is None or name == "":
         return None
     for i in range(len(name)):
@@ -1281,6 +1438,12 @@ def gammaCorrect(linearColor):
     return list(mathutils.Color(linearColor[:3]).from_scene_linear_to_srgb())
 
 
+def s_rgb_alpha_1_tuple(linearColor):
+    s_rgb = gammaCorrect(linearColor)
+    s_rgb.append(1.0)
+    return tuple(s for s in s_rgb)
+
+
 def gammaCorrectValue(linearValue):
     # doesn't need to use `colorToLuminance` since all values are the same
     return mathutils.Color((linearValue, linearValue, linearValue)).from_scene_linear_to_srgb().v
@@ -1299,6 +1462,16 @@ def exportColor(lightColor):
     return [scaleToU8(value) for value in gammaCorrect(lightColor)]
 
 
+def get_clean_color(color: list, include_alpha=False, round_color=True, srgb_to_linear=False) -> list:
+    color = list(color)
+    if srgb_to_linear:
+        color = gammaCorrect(color[:3]) + color[3:]
+    color = color[: 4 if include_alpha else 3]
+    if include_alpha and len(color) < 4:
+        color = color + [1.0]
+    return tuple(round(channel, 4) if round_color else channel for channel in color)
+
+
 def printBlenderMessage(msgSet, message, blenderOp):
     if blenderOp is not None:
         blenderOp.report(msgSet, message)
@@ -1311,15 +1484,16 @@ def bytesToInt(value):
 
 
 def bytesToHex(value, byteSize=4):
-    return format(bytesToInt(value), "#0" + str(byteSize * 2 + 2) + "x")
+    return format(bytesToInt(value), f"#0{(byteSize * 2 + 2)}x")
 
 
 def bytesToHexClean(value, byteSize=4):
-    return format(bytesToInt(value), "0" + str(byteSize * 2) + "x")
+    return format(bytesToInt(value), f"#0{(byteSize * 2)}x")
 
 
-def intToHex(value, byteSize=4):
-    return format(value, "#0" + str(byteSize * 2 + 2) + "x")
+def intToHex(value, byte_size=4, signed=True):
+    value = int(value)
+    return format(value if signed else cast_integer(value, byte_size * 8, False), f"#0{(byte_size * 2 + 2)}x")
 
 
 def intToBytes(value, byteSize):
@@ -1360,7 +1534,10 @@ def readVectorFromShorts(command, offset):
 
 
 def readFloatFromShort(command, offset):
-    return int.from_bytes(command[offset : offset + 2], "big", signed=True) / bpy.context.scene.blenderToSM64Scale
+    return (
+        int.from_bytes(command[offset : offset + 2], "big", signed=True)
+        / bpy.context.scene.fast64.sm64.blender_to_sm64_scale
+    )
 
 
 def writeVectorToShorts(command, offset, values):
@@ -1370,13 +1547,13 @@ def writeVectorToShorts(command, offset, values):
 
 
 def writeFloatToShort(command, offset, value):
-    command[offset : offset + 2] = int(round(value * bpy.context.scene.blenderToSM64Scale)).to_bytes(
+    command[offset : offset + 2] = int(round(value * bpy.context.scene.fast64.sm64.blender_to_sm64_scale)).to_bytes(
         2, "big", signed=True
     )
 
 
 def convertFloatToShort(value):
-    return int(round((value * bpy.context.scene.blenderToSM64Scale)))
+    return int(round((value * bpy.context.scene.fast64.sm64.blender_to_sm64_scale)))
 
 
 def convertEulerFloatToShort(value):
@@ -1493,18 +1670,26 @@ def normToSigned8Vector(normal):
 
 def unpackNormalS8(packedNormal: int) -> Tuple[int, int, int]:
     assert isinstance(packedNormal, int) and packedNormal >= 0 and packedNormal <= 0xFFFF
-    xo, yo = packedNormal >> 8, packedNormal & 0xFF
-    # This is following the instructions in F3DEX3
-    x, y = xo & 0x7F, yo & 0x7F
-    z = x + y
-    zNeg = bool(z & 0x80)
-    x2, y2 = x ^ 0x7F, y ^ 0x7F  # this is actually producing 7F - x, 7F - y
-    z = z ^ 0x7F  # 7F - x - y; using xor saves an instruction and a register on the RSP
-    if zNeg:
-        x, y = x2, y2
-    x, y = -x if xo & 0x80 else x, -y if yo & 0x80 else y
-    z = z - 0x100 if z & 0x80 else z
-    assert abs(x) + abs(y) + abs(z) == 127
+    if bpy.context.scene.packed_normals_algorithm == "565":
+        x = packedNormal & 0xF800
+        y = (packedNormal & 0x07E0) << 5
+        z = (packedNormal & 0x001F) << 11
+        x, y, z = tuple(map(lambda n: (n - 0x10000 if n & 0x8000 else n), (x, y, z)))
+    elif bpy.context.scene.packed_normals_algorithm == "Octahedral":
+        xo, yo = packedNormal >> 8, packedNormal & 0xFF
+        # This is following the instructions in F3DEX3
+        x, y = xo & 0x7F, yo & 0x7F
+        z = x + y
+        zNeg = bool(z & 0x80)
+        x2, y2 = x ^ 0x7F, y ^ 0x7F  # this is actually producing 7F - x, 7F - y
+        z = z ^ 0x7F  # 7F - x - y; using xor saves an instruction and a register on the RSP
+        if zNeg:
+            x, y = x2, y2
+        x, y = -x if xo & 0x80 else x, -y if yo & 0x80 else y
+        z = z - 0x100 if z & 0x80 else z
+        assert abs(x) + abs(y) + abs(z) == 127
+    else:
+        raise PluginError("Invalid packed normals algorithm")
     return x, y, z
 
 
@@ -1514,24 +1699,41 @@ def unpackNormal(packedNormal: int) -> Vector:
 
 
 def packNormal(normal: Vector) -> int:
-    # Convert standard normal to constant-L1 normal
-    assert len(normal) == 3
-    l1norm = abs(normal[0]) + abs(normal[1]) + abs(normal[2])
-    xo, yo, zo = tuple([int(round(a * 127.0 / l1norm)) for a in normal])
-    if abs(xo) + abs(yo) > 127:
-        yo = int(math.copysign(127 - abs(xo), yo))
-    zo = int(math.copysign(127 - abs(xo) - abs(yo), zo))
-    assert abs(xo) + abs(yo) + abs(zo) == 127
-    # Pack normals
-    xsign, ysign = xo & 0x80, yo & 0x80
-    x, y = abs(xo), abs(yo)
-    if zo < 0:
-        x, y = 0x7F - x, 0x7F - y
-    x, y = x | xsign, y | ysign
-    packedNormal = x << 8 | y
-    # The only error is in the float to int rounding above. The packing and unpacking
-    # will precisely restore the original int values.
-    assert (xo, yo, zo) == unpackNormalS8(packedNormal)
+    if bpy.context.scene.packed_normals_algorithm == "565":
+
+        def convertComponent(v: float, range: int):
+            v = int(round(v * float(range)))
+            v = min(max(v, -range), range - 1)
+            v = v if v >= 0 else v + 2 * range
+            return v
+
+        x = convertComponent(normal[0], 16) << 11
+        y = convertComponent(normal[1], 32) << 5
+        z = convertComponent(normal[2], 16)
+        assert (x & y) == 0 and (y & z) == 0 and (x & z) == 0
+        packedNormal = x | y | z
+        assert packedNormal >= 0 and packedNormal <= 0xFFFF
+    elif bpy.context.scene.packed_normals_algorithm == "Octahedral":
+        # Convert standard normal to constant-L1 normal
+        assert len(normal) == 3
+        l1norm = abs(normal[0]) + abs(normal[1]) + abs(normal[2])
+        xo, yo, zo = tuple([int(round(a * 127.0 / l1norm)) for a in normal])
+        if abs(xo) + abs(yo) > 127:
+            yo = int(math.copysign(127 - abs(xo), yo))
+        zo = int(math.copysign(127 - abs(xo) - abs(yo), zo))
+        assert abs(xo) + abs(yo) + abs(zo) == 127
+        # Pack normals
+        xsign, ysign = xo & 0x80, yo & 0x80
+        x, y = abs(xo), abs(yo)
+        if zo < 0:
+            x, y = 0x7F - x, 0x7F - y
+        x, y = x | xsign, y | ysign
+        packedNormal = x << 8 | y
+        # The only error is in the float to int rounding above. The packing and unpacking
+        # will precisely restore the original int values.
+        assert (xo, yo, zo) == unpackNormalS8(packedNormal)
+    else:
+        raise PluginError("Invalid packed normals algorithm")
     return packedNormal
 
 
@@ -1549,6 +1751,10 @@ def byteMask(data, offset, amount):
 
 def bitMask(data, offset, amount):
     return (~(-1 << amount) << offset & data) >> offset
+
+
+def is_bit_active(x: int, index: int):
+    return ((x >> index) & 1) == 1
 
 
 def read16bitRGBA(data):
@@ -1592,8 +1798,8 @@ def all_values_equal_x(vals: Iterable, test):
 def get_blender_to_game_scale(context):
     match context.scene.gameEditorMode:
         case "SM64":
-            return context.scene.blenderToSM64Scale
-        case "OOT":
+            return context.scene.fast64.sm64.blender_to_sm64_scale
+        case "OOT" | "MM":
             return context.scene.ootBlenderScale
         case "F3D":
             # TODO: (V5) create F3D game editor mode, utilize that scale
@@ -1617,61 +1823,97 @@ def lightDataToObj(lightData):
     for obj in bpy.context.scene.objects:
         if obj.data == lightData:
             return obj
-    raise PluginError("A material is referencing a light that is no longer in the scene (i.e. has been deleted).")
+    raise PluginError(
+        f'Referencing a light ("{lightData.name}") that is no longer in the scene (i.e. has been deleted).'
+    )
 
 
-def ootGetSceneOrRoomHeader(parent, idx, isRoom):
-    # This should be in oot_utility.py, but it is needed in f3d_material.py
+def ootGetSceneOrRoomHeader(parent: bpy.types.Object, idx: int, isRoom: bool):
+    from .game_data import game_data  # circular import fix
+
+    # This should be in z64/utility.py, but it is needed in f3d_material.py
     # which creates a circular import. The real problem is that the F3D render
     # settings stuff should be in a place which can import both SM64 and OoT
     # code without circular dependencies.
     if idx < 0:
         raise PluginError("Alternate scene/room header index too low: " + str(idx))
+
     target = "Room" if isRoom else "Scene"
     altHeaders = getattr(parent, "ootAlternate" + target + "Headers")
+
     if idx == 0:
         return getattr(parent, "oot" + target + "Header")
-    elif 1 <= idx <= 3:
-        if idx == 1:
-            ret = altHeaders.childNightHeader
-        elif idx == 2:
-            ret = altHeaders.adultDayHeader
-        else:
-            ret = altHeaders.adultNightHeader
-        return None if ret.usePreviousHeader else ret
-    else:
-        if idx - 4 >= len(altHeaders.cutsceneHeaders):
-            return None
-        return altHeaders.cutsceneHeaders[idx - 4]
+    elif game_data.z64.is_oot():
+        if 1 <= idx <= (game_data.z64.cs_index_start - 1):
+            if idx == 1:
+                ret = altHeaders.childNightHeader
+            elif idx == 2:
+                ret = altHeaders.adultDayHeader
+            else:
+                ret = altHeaders.adultNightHeader
+            return None if ret.usePreviousHeader else ret
+
+    if idx - game_data.z64.cs_index_start >= len(altHeaders.cutsceneHeaders):
+        return None
+    return altHeaders.cutsceneHeaders[idx - game_data.z64.cs_index_start]
 
 
 def ootGetBaseOrCustomLight(prop, idx, toExport: bool, errIfMissing: bool):
-    # This should be in oot_utility.py, but it is needed in render_settings.py
+    # This should be in z64/utility.py, but it is needed in render_settings.py
     # which creates a circular import. The real problem is that the F3D render
     # settings stuff should be in a place which can import both SM64 and OoT
     # code without circular dependencies.
     assert idx in {0, 1}
     col = getattr(prop, "diffuse" + str(idx))
-    dir = (mathutils.Vector((1.0, 1.0, 1.0)) * (1.0 if idx == 0 else -1.0)).normalized()
+    dir = (mathutils.Vector((1.0, -1.0, 1.0)) * (1.0 if idx == 0 else -1.0)).normalized()
     if getattr(prop, "useCustomDiffuse" + str(idx)):
-        light = getattr(prop, "diffuse" + str(idx) + "Custom")
-        if light is None:
-            if errIfMissing:
-                raise PluginError("Error: Diffuse " + str(idx) + " light object not set in a scene lighting property.")
+        try:
+            light = getattr(prop, "diffuse" + str(idx) + "Custom")
+            if light is None:
+                if errIfMissing:
+                    raise PluginError("Light object not set in a scene lighting property.")
             else:
-                col = light.color
+                col = tuple(c for c in light.color) + (1.0,)
                 lightObj = lightDataToObj(light)
                 dir = getObjDirectionVec(lightObj, toExport)
+        except Exception as exc:
+            raise PluginError(f"In custom diffuse {idx}: {exc}") from exc
     col = mathutils.Vector(tuple(c for c in col))
     if toExport:
         col, dir = exportColor(col), normToSigned8Vector(dir)
     return col, dir
 
 
-def getTextureSuffixFromFormat(texFmt):
-    # if texFmt == "RGBA16":
-    #     return "rgb5a1"
-    return texFmt.lower()
+def getTextureSuffixFromFormat(texFmt: str, ciFmt: str | None, isPalette: bool):
+    if bpy.context.scene.fast64.settings.texture_name_includes_ci_format:
+        if ciFmt:
+            fmtName = f"{texFmt}_{ciFmt}"
+        else:
+            fmtName = texFmt
+    else:
+        if isPalette:
+            if ciFmt is None:
+                raise PluginError("Internal error, getTextureSuffixFromFormat required ciFmt but wasn't specified")
+            fmtName = ciFmt
+        else:
+            fmtName = texFmt
+
+    return fmtName.lower()
+
+
+# https://stackoverflow.com/a/241506
+COMMENT_PATTERN = re.compile(r'//.*?$|/\*.*?\*/|\'(?:\\.|[^\\\'])*\'|"(?:\\.|[^\\"])*"', re.DOTALL | re.MULTILINE)
+
+
+def removeComments(text: str):
+    def replacer(match: re.Match[str]):
+        s = match.group(0)
+        if s.startswith("/"):
+            return " "  # note: a space and not an empty string
+        else:
+            return s
+
+    return re.sub(COMMENT_PATTERN, replacer, text)
 
 
 binOps = {
@@ -1686,4 +1928,347 @@ binOps = {
     ast.BitOr: operator.or_,
     ast.BitAnd: operator.and_,
     ast.BitXor: operator.xor,
+    ast.Pow: operator.pow,
+    ast.FloorDiv: operator.floordiv,
+    ast.USub: operator.neg,
+    ast.UAdd: lambda a: a,
 }
+
+
+def prop_group_to_json(prop_group, blacklist: list[str] = None, whitelist: list[str] = None):
+    blacklist = ["rna_type", "name"] + (blacklist or [])
+
+    def prop_to_json(prop):
+        if isinstance(prop, list) or type(prop).__name__ == "bpy_prop_collection_idprop":
+            prop = list(prop)
+            for index, value in enumerate(prop):
+                prop[index] = prop_to_json(value)
+            return prop
+        elif isinstance(prop, Color):
+            return get_clean_color(prop)
+        elif hasattr(prop, "to_list"):  # for IDPropertyArray classes
+            return prop.to_list()
+        elif hasattr(prop, "to_dict"):
+            return prop.to_dict()
+        else:
+            return prop
+
+    data = {}
+    for prop in iter_prop(prop_group):
+        if prop in blacklist or (whitelist and prop not in whitelist):
+            continue
+        value = prop_to_json(getattr(prop_group, prop))
+        if value is not None:
+            data[prop] = value
+    return data
+
+
+def json_to_prop_group(prop_group, data: dict, blacklist: list[str] = None, whitelist: list[str] = None):
+    blacklist = ["rna_type", "name"] + (blacklist or [])
+    for prop in iter_prop(prop_group):
+        if prop in blacklist or (whitelist and prop not in whitelist):
+            continue
+        default = getattr(prop_group, prop)
+        if isinstance(default, list) or type(default).__name__ == "bpy_prop_collection_idprop":
+            if prop in data:
+                default.clear()
+            for element in data.get(prop, default):
+                default.add()
+                if hasattr(default[-1], "from_dict"):
+                    default[-1].from_dict(element)
+                else:
+                    json_to_prop_group(default[-1], element, blacklist, whitelist)
+        elif hasattr(default, "from_dict"):
+            default.from_dict(data.get(prop, {}))
+        else:
+            setattr(prop_group, prop, data.get(prop, default))
+
+
+def fix_invalid_props(prop_group):
+    """Fixes simple invalid values like deprecated enums and values that are out of range."""
+    for prop_attr in iter_prop(prop_group):
+        if prop_attr in {"rna_type", "name"}:
+            continue
+        prop_value = getattr(prop_group, prop_attr)
+        prop_def: bpy.types.Property = prop_group.bl_rna.properties[prop_attr]
+        if prop_def.type == "COLLECTION":
+            for element in prop_value:
+                fix_invalid_props(element)
+        elif prop_def.type == "POINTER" and isinstance(prop_value, bpy.types.PropertyGroup):
+            fix_invalid_props(prop_value)
+        elif prop_def.type == "ENUM":
+            if prop_value not in [enum.identifier for enum in prop_def.enum_items]:
+                prop_group[prop_attr] = prop_def.default
+        elif prop_value is not None:  # Sets this again, ensures ints, floats and colors are within their range
+            prop_group[prop_attr] = prop_value
+
+
+T = TypeVar("T")
+SetOrVal = T | list[T]
+
+
+def get_first_set_prop(old_loc, old_props: SetOrVal[str]):
+    """Pops all old props and returns the first one that is set"""
+
+    def as_set(val: SetOrVal[T]) -> set[T]:
+        if isinstance(val, Iterable) and not isinstance(val, str):
+            return set(val)
+        else:
+            return {val}
+
+    result = None
+    for old_prop in as_set(old_props):
+        old_value = old_loc.pop(old_prop, None)
+        if old_value is not None:
+            result = old_value
+    return result
+
+
+def upgrade_old_prop(
+    new_loc,
+    new_prop: str,
+    old_loc,
+    old_props: SetOrVal[str],
+    old_enum: list[str] = None,
+    fix_forced_base_16=False,
+):
+    try:
+        new_prop_def = new_loc.bl_rna.properties[new_prop]
+        new_prop_value = getattr(new_loc, new_prop)
+        assert not old_enum or new_prop_def.type == "ENUM"
+        assert not (old_enum and fix_forced_base_16)
+
+        old_value = get_first_set_prop(old_loc, old_props)
+        if old_value is None:
+            return False
+
+        if new_prop_def.type == "ENUM":
+            if isinstance(old_value, str):
+                new_enum_options = {enum_item.identifier for enum_item in new_prop_def.enum_items}
+                if old_value not in new_enum_options:
+                    return False
+            elif not isinstance(old_value, int):
+                raise ValueError(f"({old_value}) not an int, but {new_prop} is an enum")
+            elif old_enum:
+                if old_value >= len(old_enum):
+                    raise ValueError(f"({old_value}) not in {old_enum}")
+                old_value = old_enum[old_value]
+            else:
+                if old_value >= len(new_prop_def.enum_items):
+                    raise ValueError(f"({old_value}) not in {new_prop}´s enum items")
+                old_value = new_prop_def.enum_items[old_value].identifier
+        elif isinstance(new_prop_value, bpy.types.PropertyGroup):
+            recursiveCopyOldPropertyGroup(old_value, new_prop_value)
+            print(f"Upgraded {new_prop} from old location {old_loc} with props {old_props} via recursive group copy")
+            return True
+        elif isinstance(new_prop_value, bpy.types.Collection):
+            copyPropertyCollection(old_value, new_prop_value)
+            print(f"Upgraded {new_prop} from old location {old_loc} with props {old_props} via collection copy")
+            return True
+        elif fix_forced_base_16:
+            try:
+                if not isinstance(old_value, str):
+                    raise ValueError(f"({old_value}) not a string")
+                old_value = int(old_value, 16)
+                if new_prop_def.type == "STRING":
+                    old_value = intToHex(old_value)
+            except ValueError as exc:
+                raise ValueError(f"({old_value}) not a valid base 16 integer") from exc
+
+        if new_prop_def.type == "STRING":
+            old_value = str(old_value)
+        if getattr(new_loc, new_prop, None) == old_value:
+            return False
+        setattr(new_loc, new_prop, old_value)
+        print(f'{new_prop} set to "{getattr(new_loc, new_prop)}"')
+        return True
+    except Exception as exc:
+        print(f"Failed to upgrade {new_prop} from old location {old_loc} with props {old_props}")
+        traceback.print_exc()
+        return False
+
+
+WORLD_WARNING_COUNT = 0
+
+
+def create_or_get_world(scene: Scene) -> World:
+    """
+    Given a scene, this function will return:
+    - The world selected in the scene if the scene has a selected world.
+    - The first world in bpy.data.worlds if the current file has a world. (Which it almost always does because of the f3d nodes library)
+    - Create a world named "Fast64" and return it if no world exits.
+    This function does not assign any world to the scene.
+    """
+    global WORLD_WARNING_COUNT
+    if scene.world:
+        WORLD_WARNING_COUNT = 0
+        return scene.world
+    elif bpy.data.worlds:
+        world: World = bpy.data.worlds.values()[0]
+        if WORLD_WARNING_COUNT < 10:
+            print(f'No world selected in scene, selected the first one found in this file "{world.name}".')
+            WORLD_WARNING_COUNT += 1
+        return world
+    else:  # Almost never reached because the node library has its own world
+        WORLD_WARNING_COUNT = 0
+        print(f'No world in this file, creating world named "Fast64".')
+        return bpy.data.worlds.new("Fast64")
+
+
+def set_if_different(owner: object, prop: str, value):
+    if getattr(owner, prop) != value:
+        setattr(owner, prop, value)
+
+
+def set_prop_if_in_data(owner: object, prop_name: str, data: dict, data_name: str):
+    if data_name in data:
+        set_if_different(owner, prop_name, data[data_name])
+
+
+def wrap_func_with_error_message(error_message: Callable):
+    """Decorator for big, reused functions that need generic info in errors, such as material exports."""
+
+    def decorator(func):
+        def wrapper(*args, **kwargs):
+            # Get the argument names and values (positional and keyword)
+            sig = inspect.signature(func)
+            bound_args = sig.bind(*args, **kwargs)
+            bound_args.apply_defaults()
+            try:
+                return func(*args, **kwargs)
+            except Exception as exc:
+                raise PluginError(f"{error_message(bound_args.arguments)} {exc}") from exc
+
+        return wrapper
+
+    return decorator
+
+
+def as_posix(path: Path) -> str:
+    if isinstance(path, Path):
+        path = path.as_posix()
+    return path.replace("\\", "/")  # Windows path sometimes still has backslashes?
+
+
+def oot_get_assets_path(base_path: str, check_exists: bool = True, use_decomp_path: bool = True):
+    # get the extracted path
+    extracted = bpy.context.scene.fast64.oot.get_extracted_path()
+    decomp_path = bpy.context.scene.ootDecompPath if use_decomp_path else "."
+
+    # get the file's path
+    file_path = Path(f"{decomp_path}/{base_path}").resolve()
+
+    # check if the path exists
+    if not file_path.exists():
+        file_path = Path(f"{bpy.context.scene.ootDecompPath}/{extracted}/{base_path}").resolve()
+
+    # if it doesn't check if the extracted path exists (we want to skip that for PNG files)
+    if check_exists and not file_path.exists():
+        raise PluginError(f"ERROR: that file don't exist ({repr(base_path)})")
+
+    return file_path
+
+
+def get_include_data(include: str, strip: bool = False):
+    """
+    Returns the file data pointed by an include's path (useful to parse *.inc.c files)
+
+    Parameters:
+    - `include`: the line where the include directive is located
+    - `strip`: set to True to return the data without any newlines or whitespaces
+    """
+
+    # remove the unwanted parts
+    include = include.replace("\n", "").removeprefix("#include ").replace('"', "")
+
+    if bpy.context.scene.gameEditorMode in {"OOT", "MM"}:
+        file_path = oot_get_assets_path(include)
+    else:
+        raise PluginError(f"ERROR: game not supported ({bpy.context.scene.gameEditorMode})")
+
+    data = removeComments(file_path.read_text())
+
+    if strip:
+        return data.replace("\n", "").replace(" ", "")
+
+    # return the data as a string
+    return data
+
+
+def get_prop_annotations(cls):
+    prop_annotations = getattr(cls, "__annotations__", None)
+
+    if prop_annotations is None:
+        setattr(cls, "__annotations__", dict())
+        prop_annotations = getattr(cls, "__annotations__")
+
+    return prop_annotations
+
+
+def get_new_object(
+    name: str,
+    data: Optional[Any],
+    do_select: bool,
+    location=[0.0, 0.0, 0.0],
+    rotation_euler=[0.0, 0.0, 0.0],
+    scale=[1.0, 1.0, 1.0],
+    parent: Optional[bpy.types.Object] = None,
+) -> bpy.types.Object:
+    new_obj = bpy.data.objects.new(name=name, object_data=data)
+    bpy.context.view_layer.active_layer_collection.collection.objects.link(new_obj)
+
+    if do_select:
+        new_obj.select_set(True)
+        bpy.context.view_layer.objects.active = new_obj
+
+    new_obj.parent = parent
+    new_obj.location = location
+    new_obj.rotation_euler = rotation_euler
+    new_obj.scale = scale
+    return new_obj
+
+
+def get_new_empty_object(
+    name: str,
+    do_select: bool = False,
+    location=[0.0, 0.0, 0.0],
+    rotation_euler=[0.0, 0.0, 0.0],
+    scale=[1.0, 1.0, 1.0],
+    parent: Optional[bpy.types.Object] = None,
+):
+    """Creates and returns a new empty object"""
+    return get_new_object(name, None, do_select, location, rotation_euler, scale, parent)
+
+
+class ExportUtils:
+    def __init__(self):
+        # get areas that are currently in local view mode
+        self.areas = []
+        for area in bpy.context.screen.areas:
+            if area.type == "VIEW_3D" and area.spaces.active.local_view is not None:
+                self.areas.append(area)
+
+    def __enter__(self):
+        # disable local views if enabled
+        for area in self.areas:
+            with bpy.context.temp_override(area=area):
+                bpy.ops.view3d.localview()
+
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        # restore local views
+        for area in self.areas:
+            with bpy.context.temp_override(area=area):
+                bpy.ops.view3d.localview()
+
+        if exc_value:
+            print("\nExecution type:", exc_type)
+            print("\nExecution value:", exc_value)
+            print("\nTraceback:", traceback)
+
+
+def get_addon_preferences():
+    from .. import get_addon_preferences
+
+    return get_addon_preferences()
