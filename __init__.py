@@ -86,7 +86,7 @@ gameEditorEnum = (
     ("MM", "MM", "Majora's Mask", 4),
     ("MK64", "MK64", "Mario Kart 64", 3),
     ("Homebrew", "Homebrew", "Homebrew", 2),
-    ("KCS", "KCS", "Kirby Crystal Shards",5),
+    ("KCS", "KCS", "Kirby Crystal Shards", 5),
 )
 
 
@@ -451,7 +451,7 @@ def set_game_defaults(scene: bpy.types.Scene, set_ucode=True):
     elif scene.gameEditorMode == "MK64":
         f3d_type = "F3DEX"
         world_defaults = mk64_world_defaults
-    elif scene.gameEditorMode in {"OOT", "MM"}:
+    elif scene.gameEditorMode in {"OOT", "MM", "KCS"}:
         f3d_type = "F3DEX2/LX2"
         world_defaults = oot_world_defaults
     elif scene.gameEditorMode == "MK64":

@@ -54,7 +54,6 @@ from ..utility import (
     rotate_object,
     get_enums_from_prop,
     parentObject,
-    GetEnums,
     prop_split,
     create_collection,
     read16bitRGBA,
@@ -1142,7 +1141,6 @@ class SM64_F3D(DL):
             )
             t.close()
 
-
     def get_f3d_data_from_model(self, start: str, last_mat: SM64_Material = None, layer: int = None):
         """recursively parse the display list in order to return a bunch of model data"""
         # inherit the mat based on the layer, or explicitly given one
@@ -1676,7 +1674,6 @@ class GraphNodes(DataParser):
 
     def GEO_ASSIGN_AS_VIEW(self, macro: Macro, depth: int):
         return self._continue_parse
-
 
     def GEO_UPDATE_NODE_FLAGS(self, macro: Macro, depth: int):
         return self._continue_parse
@@ -3156,6 +3153,7 @@ class SM64_ObjImport(Operator):
 #    Props
 # ------------------------------------------------------------------------
 
+
 class SM64_AddGroup(bpy.types.Operator):
     bl_idname = "scene.add_group"
     bl_label = "Add Group"
@@ -3421,7 +3419,6 @@ class SM64_ImportProperties(PropertyGroup):
             box.operator("scene.add_group", text="Add Group Load")
             for index, group in enumerate(self.linked_groups):
                 group.draw(box, index)
-
 
 
 # ------------------------------------------------------------------------

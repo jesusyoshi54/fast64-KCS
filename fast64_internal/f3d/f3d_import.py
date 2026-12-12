@@ -31,7 +31,7 @@ from ..f3d.f3d_enums import (
     enumPipelineMode,
 )
 
-from ..utility import hexOrDecInt, gammaInverse, GetEnums
+from ..utility import hexOrDecInt, gammaInverse, get_enums_from_prop
 from ..utility_importer import *
 from ..bin_png import convert_tex_c, convert_tex_bin
 
@@ -173,6 +173,16 @@ class Texture(TexBase):
     dxt: int = 0
     texels: int = 0
     num_bytes: int = 0  # to be filled in after self.determine_size
+
+    # TODO migrate to kcs
+    @property
+    def kcs_tex_bank(self):
+        return str(self.tex_img[0])
+
+    # TODO migrate to kcs
+    @property
+    def kcs_tex_index(self):
+        return str(self.tex_img[1])
 
     def determine_size(self):
         """Calculate image size using load block values and texture format
@@ -353,6 +363,8 @@ class Mat:
     def load_texture(self, force_new_tex: bool, textures: dict, path: Path, tex: Texture):
         if not tex:
             return None
+        # TODO make kirby specific implementation
+        return self.load_texture_png_KCS(path, tex)
         tex_img = textures.get(tex.tex_img)
         if tex_img and "#include" in tex_img[0]:
             return self.load_texture_png(force_new_tex, textures, path, tex)
@@ -419,6 +431,14 @@ class Mat:
     def load_texture_png(self, force_new_tex: bool, textures: dict, path: Path, tex: Texture):
         print("load tex png")
         return None
+
+    def load_texture_png_KCS(self, path: Path, tex: Texture):
+        img = path / f"bank_{tex.kcs_tex_bank}" / tex.kcs_tex_index / f"image.{tex.eval_texture_format().lower()}.png"
+        image = bpy.data.images.get(str(img))
+        if not image and img.exists():
+            return bpy.data.images.load(filepath=str(img))
+        else:
+            return image
 
     def apply_PBSDF_Mat(self, mat: bpy.types.Material, tex_path: Path, tex: Texture):
         nt = mat.node_tree
@@ -686,7 +706,7 @@ class DL(DataParser):
         new = -1
         UVmap = obj.data.uv_layers.new(name="UVMap")
         # I can get the available enums for color attrs with this func
-        vcol_enums = GetEnums(bpy.types.FloatColorAttribute, "data_type")
+        vcol_enums = get_enums_from_prop(bpy.types.FloatColorAttribute, "data_type")
         # enums were changed in a blender version, this should future proof it a little
         if "FLOAT_COLOR" in vcol_enums:
             e = "FLOAT_COLOR"
@@ -777,9 +797,9 @@ class DL(DataParser):
 
             self.f3dex2_cmd_gbi_names = {
                 f3d_gbi.G_VTX: (
-                    "gsSPVertexBin",
-                    PackedFormat(">7B", (2,), reorder=(1, 2, 3), make_str=False, bit_packing=(4, 8, 4, 8, 32)),
-                ),  # pad num_v offset+num seg_ptr, reorder -> num offset ptr
+                    "gsSPVertexBinEx2",
+                    PackedFormat(">7B", (2,), reorder=(1, 3, 5), make_str=False, bit_packing=(4, 8, 4, 7, 1, 32)),
+                ),  # pad num_v pad2 offset+num pad seg_ptr, reorder -> num offset ptr
                 f3d_gbi.G_DMA_IO: (
                     "gsSPDma_io",
                     PackedFormat(">7B", bit_packing=(1, 10, 1, 12, 32)),
@@ -883,7 +903,7 @@ class DL(DataParser):
                     f3d_gbi.G_TRI1: (
                         "gsSP1Triangle",
                         PackedFormat(
-                            ">7B", make_str=False, reorder=(4, 5, 6, 3), post_unpack=lambda args: [a // 2 for a in args]
+                            ">7B", make_str=False, reorder=(0, 1, 2, 3), post_unpack=lambda args: [a // 2 for a in args]
                         ),
                     ),  # pad123 flag v123
                     f3d_gbi.G_TRI2: (
@@ -1053,92 +1073,6 @@ class DL(DataParser):
         """
         self.parse_stream(self.get_new_stream(start_name), start_name)
 
-    def new_mesh_setup(self):
-        # carry over verts from previous model
-        carried_vert = []
-        carried_uv = []
-        carried_vcs = []
-        for buffer_vert in self.VertBuff:
-            if buffer_vert is not None:
-                carried_vert.append(self.Verts[buffer_vert])
-                carried_uv.append(self.UVs[buffer_vert])
-                carried_vcs.append(self.VCs[buffer_vert])
-        self.Verts = carried_vert
-        self.UVs = carried_uv
-        self.VCs = carried_vcs
-        # re-number verts in buf to match new location in vert list
-        for index, _ in enumerate(self.Verts):
-            self.VertBuff[index] = index
-        # clear triangles
-        self.Tris = []
-        # inherit the last used material
-        self.Mats = {-1: [self.LastMat, None]}
-
-    # you will need to apply material settings after this
-    def apply_materials_to_mesh(self, obj: bpy.types.Object, mesh: bpy.types.Mesh):
-        uv_map, vertex_color, vertex_alpha = self.setup_mesh_attrs(obj)
-        new_index = -1
-        for index, tri in enumerate(mesh.polygons):
-            next_mat = self.Mats.get(index, None)
-            if next_mat is not None or len(mesh.materials) == 0:
-                if len(mesh.materials) == 0:
-                    next_mat = self.Mats[-1]
-                new_mat = self.create_new_f3d_mat(next_mat[0], mesh)
-                if not new_mat:
-                    new_index = len(mesh.materials) - 1
-                    new_mat = mesh.materials[new_index]
-                    next_mat[1] = new_mat
-                else:
-                    mesh.materials.append(new_mat)
-                    new_index = len(mesh.materials) - 1
-            self.format_new_tri(new_index, mesh, tri, uv_map, vertex_color, vertex_alpha)
-
-    # creates UV map and vertex color attributes for a new mesh
-    def setup_mesh_attrs(self, obj):
-        bpy.context.view_layer.objects.active = obj
-        uv_map = obj.data.uv_layers.new(name="UVMap")
-        # I can get the available enums for color attrs with this func
-        vcol_enums = get_enums_from_prop(bpy.types.FloatColorAttribute, "data_type")
-        # enums were changed in a blender version, this should future proof it a little
-        if "FLOAT_COLOR" in vcol_enums:
-            enum = "FLOAT_COLOR"
-        else:
-            enum = "COLOR"
-        vertex_color = obj.data.color_attributes.get("Col")
-        if not vertex_color:
-            vertex_color = obj.data.color_attributes.new(name="Col", type=enum, domain="CORNER")
-        vertex_alpha = obj.data.color_attributes.get("Alpha")
-        if not vertex_alpha:
-            vertex_alpha = obj.data.color_attributes.new(name="Alpha", type=enum, domain="CORNER")
-        return uv_map, vertex_color, vertex_alpha
-
-    # applies uv and vcol data as well as material index
-    def format_new_tri(
-        self,
-        new_index: int,
-        mesh: bpy.types.Mesh,
-        tri: bpy.types.MeshPolygon,
-        uv_map: bpy.types.MeshUVLoopLayer,
-        vertex_color: bpy.types.FloatColorAttribute,
-        vertex_alpha: bpy.types.FloatColorAttribute,
-    ):
-        tri.material_index = new_index
-        # Get texture size or assume 32, 32 otherwise
-        image = mesh.materials[new_index].f3d_mat.tex0.tex
-        if not image:
-            WH = (32, 32)
-        else:
-            WH = image.size
-        # Set UV data and Vertex Color Data
-        for vert, loop in zip(tri.vertices, tri.loop_indices):
-            uv = self.UVs[vert]
-            vcol = self.VCs[vert]
-            # N64 uses s10.5 absolute while bpy is relative floating pt
-            uv_map.data[loop].uv = [a * (1 / (32 * b)) if b > 0 else a * 0.001 * 32 for a, b in zip(uv, WH)]
-            # N64 has funny coords
-            uv_map.data[loop].uv[1] = uv_map.data[loop].uv[1] * -1 + 1
-            vertex_color.data[loop].color = [a / 255 for a in vcol]
-
     def gsSPEndDisplayList(self, macro: Macro):
         return self._break_parse
 
@@ -1185,6 +1119,23 @@ class DL(DataParser):
     def f3d_g_vertex_parse(self, args: list[int]):
         return [args[0] + 1, *args[1:]]
 
+    def gsSPVertexBinEx2(self, macro: Macro):
+        length = macro.args[0]
+        start = macro.args[1] - length
+        v_data = [
+            self.unpack_type(self.bin_file, macro.args[2] + off * 0x10, ">3hH2h4B", make_str=False)
+            for off in range(length)
+        ]
+
+        for index, vert_buf_pos in enumerate(range(start, start + length)):
+            self.VertBuff[vert_buf_pos] = len(self.Verts) + index
+        # These are all independent data blocks in blender
+        self.Verts.extend([v[0:3] for v in v_data])
+        self.UVs.extend([v[4:6] for v in v_data])
+        self.VCs.extend([v[6:10] for v in v_data])
+        self.LastLoad = length
+        return self._continue_parse
+
     def gsSPVertexBin(self, macro: Macro):
         start = macro.args[1]
         length = macro.args[0]
@@ -1193,8 +1144,8 @@ class DL(DataParser):
             for off in range(length)
         ]
 
-        for k, i in enumerate(range(start, length, 1)):
-            self.VertBuff[i] = [v_data[k], start]
+        for index, vert_buf_pos in enumerate(range(start, start + length)):
+            self.VertBuff[vert_buf_pos] = len(self.Verts) + index
         # These are all independent data blocks in blender
         self.Verts.extend([v[0:3] for v in v_data])
         self.UVs.extend([v[4:6] for v in v_data])
@@ -1227,7 +1178,7 @@ class DL(DataParser):
             offset : offset + vertex_load_length
         ]  # If you use array indexing here then you deserve to have this not work
         loaded_verts: tuple("pos", "uvs", "norm") = [self.parse_vert(v) for v in loaded_verts]
-        for index, vert_buf_pos in enumerate(range(vertex_load_start, vertex_load_length)):
+        for index, vert_buf_pos in enumerate(range(vertex_load_start, vertex_load_start + vertex_load_length)):
             self.VertBuff[vert_buf_pos] = len(self.Verts) + index
         # These are all independent data blocks in blender
         self.Verts.extend([v[0] for v in Verts])
@@ -1568,11 +1519,6 @@ class DL(DataParser):
         self.last_mat.env_color = macro.args
         return self._continue_parse
 
-    def gsDPSetBlendColor(self, macro: Macro):
-        self.NewMat = 1
-        self.LastMat.blend_color = macro.args
-        return self.continue_parse
-
     # multiple geo modes can happen in a row that contradict each other
     # this is mostly due to culling wanting diff geo modes than drawing
     # but sometimes using the same vertices
@@ -1673,62 +1619,6 @@ class DL(DataParser):
         self.NewMat = 1
         self.last_mat.Combiner = macro.args
         return self._continue_parse
-
-    # some independent other mode settings
-    def gsDPSetTexturePersp(self, macro: Macro):
-        self.NewMat = 1
-        self.LastMat.other_mode["g_mdsft_textpersp"] = macro.args[0]
-        return self.continue_parse
-
-    def gsDPSetDepthSource(self, macro: Macro):
-        self.NewMat = 1
-        self.LastMat.other_mode["g_mdsft_zsrcsel"] = macro.args[0]
-        return self.continue_parse
-
-    def gsDPSetColorDither(self, macro: Macro):
-        self.NewMat = 1
-        self.LastMat.other_mode["g_mdsft_rgb_dither"] = macro.args[0]
-        return self.continue_parse
-
-    def gsDPSetAlphaDither(self, macro: Macro):
-        self.NewMat = 1
-        self.LastMat.other_mode["g_mdsft_alpha_dither"] = macro.args[0]
-        return self.continue_parse
-
-    def gsDPSetCombineKey(self, macro: Macro):
-        self.NewMat = 1
-        self.LastMat.other_mode["g_mdsft_combkey"] = macro.args[0]
-        return self.continue_parse
-
-    def gsDPSetTextureConvert(self, macro: Macro):
-        self.NewMat = 1
-        self.LastMat.other_mode["g_mdsft_textconv"] = macro.args[0]
-        return self.continue_parse
-
-    def gsDPSetTextureFilter(self, macro: Macro):
-        self.NewMat = 1
-        self.LastMat.other_mode["g_mdsft_text_filt"] = macro.args[0]
-        return self.continue_parse
-
-    def gsDPSetTextureLOD(self, macro: Macro):
-        self.NewMat = 1
-        self.LastMat.other_mode["g_mdsft_textlod"] = macro.args[0]
-        return self.continue_parse
-
-    def gsDPSetTextureDetail(self, macro: Macro):
-        self.NewMat = 1
-        self.LastMat.other_mode["g_mdsft_textdetail"] = macro.args[0]
-        return self.continue_parse
-
-    def gsDPPipelineMode(self, macro: Macro):
-        self.NewMat = 1
-        self.LastMat.other_mode["g_mdsft_pipeline"] = macro.args[0]
-        return self.continue_parse
-
-    def gsDPSetAlphaCompare(self, macro: Macro):
-        self.NewMat = 1
-        self.LastMat.other_mode["g_mdsft_alpha_compare"] = macro.args[0]
-        return self.continue_parse
 
     # root tile, scale and set tex
     def gsSPTexture(self, macro: Macro):
@@ -1911,8 +1801,7 @@ class DL(DataParser):
 
     # given tri args in gbi cmd, give appropriate tri indices in vert list
     def parse_tri(self, Tri: list[int]):
-        L = len(self.Verts)
-        return [a + L - self.LastLoad for a in Tri]
+        return [self.VertBuff[a] for a in Tri]
 
     def make_new_material(self):
         if self.NewMat:

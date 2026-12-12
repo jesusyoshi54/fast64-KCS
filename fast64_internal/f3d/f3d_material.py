@@ -3719,8 +3719,11 @@ class RDPSettings(PropertyGroup):
         update=update_node_values_with_preset,
     )
 
-    # render mode settings
-    render_mode: bpy.props.PointerProperty(type=RenderModeProperty)
+    # cycle independent
+    set_rendermode: bpy.props.BoolProperty(
+        default=False,
+        update=update_node_values_with_preset,
+    )
     rendermode_advanced_enabled: bpy.props.BoolProperty(
         default=False,
         update=update_node_values_with_preset,
@@ -5290,7 +5293,6 @@ mat_classes = (
     ProceduralAnimProperty,
     ProcAnimVectorProperty,
     PrimDepthSettings,
-    RenderModeProperty,
     RDPSettings,
     DefaultRDPSettingsPanel,
     CelLevelProperty,

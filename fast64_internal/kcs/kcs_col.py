@@ -14,6 +14,7 @@ from typing import BinaryIO, TextIO, NamedTuple
 
 from .kcs_data import *
 from .kcs_utils import *
+from ..utility_importer import *
 from ..utility import (
     propertyGroupGetEnums,
     transform_mtx_blender_to_n64,
@@ -28,21 +29,23 @@ from ..utility import (
 # ------------------------------------------------------------------------
 
 
-# for selecting proper misc type of imp bin
-class MiscBinary(BinProcess):
-    _vert_sig = (0x270F, 0x270F, 0x270F)
+class MiscBinary(KCS_BinProcess):
+    """Misc data base class which self selects proper subclass based on header"""
 
-    def __new__(self, file: BinaryIO):
-        self.file = file
-        sig_obj = self.upt(self, 4, ">3H", 6)
+    _vert_sig = [0x270F, 0x270F, 0x270F]
+
+    def __new__(self, bin_file: BinaryIO):
+        self.bin_file = bin_file
+        # pass 'self' as arg because this is __new__
+        sig_obj = self.unpack_type(self, self.bin_file, 4, ">3H", make_str=False)
         if sig_obj == self._vert_sig:
-            feature = "obj"
+            feature = "obj"  # TODO, implement object parsing/importing somehow?
         else:
-            sig_obj = self.upt(self, 16, ">3H", 6)
+            sig_obj = self.unpack_type(self, self.bin_file, 16, ">3H", make_str=False)
             if sig_obj == self._vert_sig:
                 feature = "level"
             else:
-                feature = "particle"
+                feature = "particle"  # TODO, implement particle parsing/importing somehow?
         subclass_map = {subclass.feature: subclass for subclass in self.__subclasses__()}
         subclass = subclass_map[feature]
         instance = super(MiscBinary, subclass).__new__(subclass)
@@ -52,10 +55,10 @@ class MiscBinary(BinProcess):
 class LevelBinary(MiscBinary):
     feature = "level"
 
-    def __init__(self, file: BinaryIO):
-        self.main_header = self.upt(0, ">3L", 12)
-        self.col_header = self.upt(self.main_header[0], ">17L", 68)
-        self.node_header = self.upt(self.main_header[1], ">4L", 16)
+    def __init__(self, bin_file: BinaryIO):
+        self.main_header = self.unpack_type_kcs(0, ">3L")
+        self.col_header = self.unpack_type_kcs(self.main_header[0], ">17L")
+        self.node_header = self.unpack_type_kcs(self.main_header[1], ">4L")
         self.num_nodes = self.node_header[0]
         self.path_nodes = {}
         for i in range(self.num_nodes):
@@ -67,10 +70,10 @@ class LevelBinary(MiscBinary):
         vec3f = namedtuple("vec3", "x y z")
         if start:
             while True:
-                sig = self.upt(start + x * 0x2C, ">L", 4)
+                sig = self.unpack_type_kcs(start + x * 0x2C, ">L")
                 if sig == 0x99999999:
                     break
-                ent = self.upt(start + x * 0x2C, ">6BH9f", 0x2C)
+                ent = self.unpack_type_kcs(start + x * 0x2C, ">6BH9f")
                 pos, rot, scale = [vec3f._make(ent[3 * i + 7 : 3 * i + 10]) for i in range(3)]
                 self.entities.append(entity._make([*ent[:7], pos, rot, scale]))
                 x += 1
@@ -79,18 +82,16 @@ class LevelBinary(MiscBinary):
     def decode_node(self, num: int):
         node = BpyNode(num)
         path_node = self.node_header[1] + (num * 16)
-        node.path_node = self.upt(path_node, ">3L2H", 16)
-        node.kirb_node = Kirby_Node(*self.unpack_struct(node.path_node[0], Kirby_Settings_Node_Unpack))
-        node.cam_node = Camera_Node(*self.unpack_struct(node.path_node[0] + 0x20, Camera_Node_Unpack))
-        node.path_footer = self.upt(node.path_node[1], ">2HfLf2L", 0x18)
+        node.path_node = self.unpack_type_kcs(path_node, ">3L2H")
+        node.kirb_node = Kirby_Node(*self.unpack_struct(self.bin_file, node.path_node[0], Kirby_Settings_Node_Unpack))
+        node.cam_node = Camera_Node(*self.unpack_struct(self.bin_file, node.path_node[0] + 0x20, Camera_Node_Unpack))
+        node.path_footer = self.unpack_type_kcs(node.path_node[1], ">2HfLf2L")
         node.num_connections = node.path_node[3]
-        node.node_connections = self.upt(
-            node.path_node[2], ">%dB" % (0x4 * node.num_connections), 0x4 * node.num_connections
-        )
+        node.node_connections = self.unpack_type_kcs(node.path_node[2], ">%dB" % (0x4 * node.num_connections))
         node.is_loop = node.path_node[4]
         self.path_nodes[num] = node
         node.path_matrix = [
-            self.upt(node.path_footer[3] + 12 * i, ">3f", 12)
+            self.unpack_type_kcs(node.path_footer[3] + 12 * i, ">3f")
             for i in range(node.path_footer[1] + (node.path_footer[0] >> 8))
         ]
 
@@ -98,17 +99,17 @@ class LevelBinary(MiscBinary):
         tri_num = self.col_header[1]
         vert_num = self.col_header[3]
         water_num = self.col_header[14]
-        self.triangles = [self.upt(a * 20 + self.col_header[0], ">10H", 20) for a in range(1, tri_num)]
-        self.vertices = [self.upt(a * 6 + self.col_header[2], ">3h", 6) for a in range(1, vert_num)]
+        self.triangles = [self.unpack_type_kcs(a * 20 + self.col_header[0], ">10H") for a in range(1, tri_num)]
+        self.vertices = [self.unpack_type_kcs(a * 6 + self.col_header[2], ">3h") for a in range(1, vert_num)]
         de_groups = self.col_header[11]
         de_indices = self.col_header[12]
         x = 0
         self.de_tris = {}
         pops = []
         while x + de_groups + 2 < de_indices:
-            grp = self.upt(x + de_groups, ">3H", 6)
+            grp = self.unpack_type_kcs(x + de_groups, ">3H")
             if grp[0] != 0:
-                indices = [self.upt(2 * grp[1] + de_indices + 2 * i, ">H", 2) - 1 for i in range(grp[0])]
+                indices = [self.unpack_type_kcs(2 * grp[1] + de_indices + 2 * i, ">H") - 1 for i in range(grp[0])]
                 self.de_tris[grp[2]] = [self.triangles[a] for a in indices]
                 pops.extend(indices)
             x += 6

@@ -10,12 +10,11 @@ from functools import lru_cache
 from pathlib import Path
 from mathutils import Vector, Euler, Matrix
 from collections import namedtuple
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from copy import deepcopy
 from re import findall
 from typing import BinaryIO, TextIO, Any
 
-from . import f3dex2
 from .kcs_anims import import_anim_bin
 from .kcs_utils import *
 from .kcs_data import (
@@ -23,6 +22,8 @@ from .kcs_data import (
     geo_block_header_struct,
     layout_struct,
     texture_scroll_struct,
+    ARR_TERMINATOR,
+    BI_STOP,
 )
 
 from ..utility_importer import *
@@ -92,24 +93,24 @@ class tx_scroll:
 
 # each texture scroll will start from an array of ptrs, and each ptr will reference
 # tex scroll data
-class Tex_Scroll(BinProcess, BinWrite):
+class Tex_Scroll(KCS_BinProcess, KCS_BinWrite):
     def extract_dict(self, start, dict):
         a = []
         for k, v in dict.items():
             try:
                 if v[3]:
-                    a.append(self.upt(start + k, v[0], v[2]))
+                    a.append(self.unpack_type_kcs(start + k, v[0]))
             except:
-                a.append(self.upt(start + k, v[0], v[2]))
+                a.append(self.unpack_type_kcs(start + k, v[0]))
         return a
 
-    def __init__(self, scrollPtrs, file, ptr):
+    def __init__(self, scrollPtrs, bin_file, ptr):
         self.scroll_ptrs = scrollPtrs
         self.scrolls = {}
-        self.file = file
+        self.bin_file = bin_file
         self.ptr = ptr
         for p in scrollPtrs:
-            if p != 0x99999999 and p:
+            if p != ARR_TERMINATOR and p:
                 # get struct
                 scr = tx_scroll(self.extract_dict(self.seg2phys(p), texture_scroll_struct))
                 self.scrolls[p] = scr
@@ -117,42 +118,27 @@ class Tex_Scroll(BinProcess, BinWrite):
                 if scr.scroll.palettes:
                     start = self.seg2phys(scr.scroll.palettes)
                     self.pal_start = scr.scroll.textures
-                    scr.palettes = self.get_BI_pairs(start, stop=(0x9999, 0x9999))
+                    scr.palettes = self.get_bank_index_pairs(start, stop=BI_STOP)
                 # search for textures
                 if scr.scroll.textures:
                     start = self.seg2phys(scr.scroll.textures)
                     self.tx_start = scr.scroll.textures
-                    scr.textures = self.get_BI_pairs(start, stop=(0x9999, 0x9999))
+                    scr.textures = self.get_bank_index_pairs(start, stop=BI_STOP)
 
 
 # used to parse imports with specific kirby information, works on entire layouts
 class KCS_F3d(DL):
-    def __init__(self, last_mat=None):
+    def __init__(self, bin_file, last_mat=None, parse_target=DataParser._binary_parsing):
         self.last_layout = None
         self.cur_geo = None
-        super().__init__(lastmat=last_mat)
-
-    # the dl stream is already split into a tuple of name, args so
-    # I'll alter the parsing bhv to reflect that
-    def parse_stream(self, dat_stream: Sequence[Any], entry_id: Any):
-        parser = self.parsed_streams.get(entry_id)
-        if not parser:
-            self.parsed_streams[entry_id] = (parser := Parser(dat_stream))
-        for line in parser.stream():
-            cur_macro = Macro(*line)
-            func = getattr(self, cur_macro.cmd, None)
-            if not func:
-                raise Exception(f"Macro {cur_macro} not found in parser function")
-            else:
-                flow_status = func(cur_macro)
-            if flow_status == self.break_parse:
-                return
+        super().__init__(lastmat=last_mat, parse_target=parse_target)
+        self.bin_file = bin_file
 
     # use tex scroll struct info to get the equivalent dynamic DL, and set the t_scroll flag to true in mat so when getting mats, I can return an array of mats
     def insert_scroll_dyn_dl(self, Geo, layout, scr_num):
         Tex_Scroll = Geo.tex_scrolls[Geo.tex_header[layout.index]]
         scr = Tex_Scroll.scrolls[Tex_Scroll.scroll_ptrs[scr_num]]
-        self.LastMat.tx_scr = scr
+        self.last_mat.tx_scr = scr
         flgs = scr.scroll.flags
         # do textures and palettes by taking only the first texture, the rest will have to go into the scroll object
         if flgs & 3:
@@ -161,13 +147,13 @@ class KCS_F3d(DL):
             Siz = scr.scroll.siz1
             loadtex = Texture(Timg, Fmt, Siz)
             loadtex.scr_tex = scr.textures[:-1]
-            self.LastMat.loadtex = loadtex
+            self.last_mat.loadtex = loadtex
             # if both textures are present, dyn DL loads tex1 (tile 6)
             # this results in both just being the same as far as my
             # export is concerned, but I will replicate DL bhv
             if flgs & 3 == 3:
-                self.LastMat.tex1 = loadtex
-                self.LastMat.tex1.scr_tex = scr.textures[:-1]
+                self.last_mat.tex1 = loadtex
+                self.last_mat.tex1.scr_tex = scr.textures[:-1]
         # if there is both a tex and a palette, then the load TLUT
         # is inside of the dyn DL, otherwise it isn't
         if flgs & 4:
@@ -177,123 +163,128 @@ class KCS_F3d(DL):
             pal_tex = Texture(Timg, Fmt, Siz)
             pal_tex.scr_pal = scr.palettes[:-1]
             if scr.scroll.flags & 3:
-                self.LastMat.pal = pal_tex
+                self.last_mat.pal = pal_tex
             else:
-                self.LastMat.loadtex = pal_tex
+                self.last_mat.loadtex = pal_tex
         # set some color registers
         if flgs & 0x400:
-            self.LastMat.env = scr.scroll.env_col
+            self.last_mat.env = scr.scroll.env_col
         if flgs & 0x800:
-            self.LastMat.blend = scr.scroll.blend_col
+            self.last_mat.blend = scr.scroll.blend_col
         if flgs & 0x1000:
-            self.LastMat.light_col[1] = scr.scroll.light1_col
+            self.last_mat.light_col[1] = scr.scroll.light1_col
         if flgs & 0x2000:
-            self.LastMat.light_col[2] = scr.scroll.light2_col
+            self.last_mat.light_col[2] = scr.scroll.light2_col
         # prim is sort of special and set with various flags
         if flgs & 0x18:
-            self.LastMat.prim = (0, scr.scroll.primLODFrac, scr.scroll.prim_col)
+            self.last_mat.prim = (0, scr.scroll.primLODFrac, scr.scroll.prim_col)
         # texture scale
         if flgs & 0x80:
-            self.LastMat.tex_scale = (scr.scroll.xScale, scr.scroll.yScale)
+            self.last_mat.tex_scale = (scr.scroll.xScale, scr.scroll.yScale)
 
     # recursively parse the display list in order to return a bunch of model data
-    def get_data_from_dl(self, Geo, layout, last_mat=None):
-        self.new_mesh_setup()
+    def get_data_from_dl(self, geo, layout, last_mat=None):
         self.NewMat = 0
-        self.cur_geo = Geo
+        self.cur_geo = geo
         self.last_layout = layout
         if not last_mat:
-            self.LastMat = Mat()
+            self.last_mat = Mat()
         else:
-            self.LastMat = last_mat
-        if hasattr(layout, "DLs"):
-            for entry_ptr in layout.entry:
-                self.parse_stream(layout.DLs[entry_ptr], entry_ptr)
+            self.last_mat = last_mat
+        for entry in layout.entries:
+            print(entry)
+            for gfx_list in entry.gfx_lists:
+                if gfx_list:
+                    print(hex(gfx_list))
+                    self.parse_stream_DL(self.seg2phys(gfx_list))
         return (self.Verts, self.Tris)
 
     def gsSPBranchList(self, macro: Macro):
-        if seg4_ptr := self.eval_dl_segptr(macro.args[0]):
+        print(macro)
+        if seg4_ptr := self.seg2phys(macro.args[0]):
             self.reset_parser(seg4_ptr)
-            self.parse_stream(self.last_layout.DLs[seg4_ptr], seg4_ptr)
+            self.parse_stream([], seg4_ptr)
         else:
             scr_num = (eval(macro.args[0]) & 0xFFFF) // 8
             self.insert_scroll_dyn_dl(self.cur_geo, self.last_layout, scr_num)
 
-        return self.break_parse
+        return self._break_parse
 
-    def gsSPBranchLessZraw(self, macro: Macro):
-        if seg4_ptr := self.eval_dl_segptr(macro.args[0]):
+    def gsSPBranchLessZrg(self, macro: Macro):
+        print(macro)
+        if seg4_ptr := self.seg2phys(macro.args[0]):
             self.reset_parser(seg4_ptr)
-            self.parse_stream(self.last_layout.DLs[seg4_ptr], seg4_ptr)
+            self.parse_stream([], seg4_ptr)
         else:
             scr_num = (eval(macro.args[0]) & 0xFFFF) // 8
             self.insert_scroll_dyn_dl(self.cur_geo, self.last_layout, scr_num)
 
-        return self.continue_parse
+        return self._continue_parse
 
-    def gsSPDisplayList(self, macro: Macro):
-        if seg4_ptr := self.eval_dl_segptr(macro.args[0]):
+    def gsSPDisplayListBin(self, macro: Macro):
+        # print(macro)
+        seg4_ptr = self.seg2phys(macro.args[2])
+        if seg4_ptr >> 24 != 0xE:
             self.reset_parser(seg4_ptr)
-            self.parse_stream(self.last_layout.DLs[seg4_ptr], seg4_ptr)
+            self.parse_stream([], seg4_ptr)
         else:
             scr_num = (eval(macro.args[0]) & 0xFFFF) // 8
             self.insert_scroll_dyn_dl(self.cur_geo, self.last_layout, scr_num)
-        return self.continue_parse
-
-    def gsSPVertex(self, macro: Macro):
-        args = [int(a) for a in macro.args]
-        for index, vert_buf_pos in enumerate(range(args[2], args[2] + args[1], 1)):
-            self.VertBuff[vert_buf_pos] = len(self.Verts) + index
-        # verts are pre processed
-        self.Verts.extend(self.cur_geo.vertices.Pos[args[0] : args[0] + args[1]])
-        self.UVs.extend(self.cur_geo.vertices.UVs[args[0] : args[0] + args[1]])
-        self.VCs.extend(self.cur_geo.vertices.VCs[args[0] : args[0] + args[1]])
-        return self.continue_parse
+        return self._continue_parse
 
     def gsDPSetTextureImage(self, macro: Macro):
         self.NewMat = 1
-        Timg = (eval(macro.args[3]) >> 16, eval(macro.args[3]) & 0xFFFF)
-        Fmt = macro.args[1]
-        Siz = macro.args[2]
-        loadtex = Texture(Timg, Fmt, Siz)
-        self.LastMat.loadtex = loadtex
-        return self.continue_parse
+        tex_img = (macro.args[3] >> 16, macro.args[3] & 0xFFFF)
+        fmt = macro.args[0]
+        siz = macro.args[1]
+        self.last_mat.loadtex = Texture(tex_img, fmt, siz)
+        return self._continue_parse
 
-    def eval_dl_segptr(self, num):
+    def seg2phys(self, num):
         num = int(num)
         if num >> 24 == 0xE:
-            return None
-        else:
             return num
-
-    def apply_f3d_mesh_dat(self, obj: bpy.types.Object, mesh: bpy.types.Mesh, tex_path: Path):
-        self.apply_materials_to_mesh(obj, mesh)
-        for index, (f3d_mat, bpy_mat) in enumerate(self.Mats.values()):
-            if not bpy_mat:
-                continue
-            f3d_mat.apply_material_settings(bpy_mat, tex_path)
-            bpy_mat.name = f"KCS f3d mat {obj.name} {index}"
-
-    def create_new_f3d_mat(self, mat: SM64_Material, mesh: bpy.types.Mesh):
-        # check if this mat was used already in another mesh (or this mat if DL is garbage or something)
-        # even looping n^2 is probably faster than duping 3 mats with blender speed
-        for j, F3Dmat in enumerate(bpy.data.materials):
-            if F3Dmat.is_f3d:
-                dupe = mat.mat_hash_f3d(F3Dmat.f3d_mat)
-                if dupe:
-                    return F3Dmat
-        if mesh.materials:
-            mat = mesh.materials[-1]
-            new = mat.id_data.copy()  # make a copy of the data block
-            # add a mat slot and add mat to it
-            mesh.materials.append(new)
         else:
-            bpy.ops.object.create_f3d_mat()  # the newest mat should be in slot[-1] for the mesh materials
-        return None
+            return num & 0x00FFFFFF
+
+    def apply_f3d_mesh_dat(self, obj: bpy.types.Object, mesh: bpy.types.Mesh, tex_path: Path, cleanup=False):
+        self.apply_mesh_data(obj, mesh, 0, tex_path, True)
+        # TODO add in cleanup operators here
 
 
 @dataclass
-class Layout(BinProcess, BinWrite):
+class EntryPoint(KCS_BinProcess, KCS_BinWrite):
+    mark: int  # op code to continue/stop
+    gfx_list: int  # ptr to display list
+
+    @property
+    def gfx_lists(self):
+        return [self.gfx_list]
+
+
+@dataclass
+class EntryDouble(KCS_BinProcess, KCS_BinWrite):
+    mark: int  # op code to continue/stop
+    gfx_list_1: int  # ptr to display list
+    gfx_list_2: int  # ptr to display list
+
+    @property
+    def gfx_lists(self):
+        return [self.gfx_list_1, self.gfx_list_2]
+
+
+@dataclass
+class DLPair(KCS_BinProcess, KCS_BinWrite):
+    gfx_list_1: int  # ptr to display list
+    gfx_list_2: int  # ptr to display list
+
+    @property
+    def gfx_lists(self):
+        return [self.gfx_list_1, self.gfx_list_2]
+
+
+@dataclass
+class Layout(KCS_BinProcess, KCS_BinWrite):
     flag: int = 0
     depth: int = 0
     ptr: int = 0
@@ -301,8 +292,8 @@ class Layout(BinProcess, BinWrite):
     rotation: Vector = (0, 0, 0)
     scale: Vector = (0, 0, 0)
     index: int = 0
-    # a manual DL stop
-    stop = None
+    # contains one of several different types of gfx list data
+    entries: list = field(default_factory=list)
 
     def __post_init__(self):
         self.symbol_init()
@@ -313,6 +304,10 @@ class Layout(BinProcess, BinWrite):
     @property
     def is_vfx(self):
         return (self.ptr >> 24) == 0x80
+
+    @property
+    def has_data(self):
+        return self.ptr and (self.ptr >> 24) == 0x04
 
     @property
     def dat(self):
@@ -336,8 +331,8 @@ class Layout(BinProcess, BinWrite):
 class FauxLayout:
     ptr: int
     index: int = 0
-    # a manual DL stop
-    stop = None
+    # contains one of several different types of gfx list data
+    entries: list = field(default_factory=list)
 
     def __hash__(self):
         return id(self)
@@ -346,23 +341,29 @@ class FauxLayout:
         return KCS_Cdata()
 
 
-# takes binary input and makes geo block data
-class GeoBinary(BinProcess):
-    _Vec3 = namedtuple("Vec3", "x y z")
-    _texture = namedtuple("texture", "fmt siz bank_index")
+# fake storage class that mirrors methods of entry point
+@dataclass
+class FauxEntry:
+    gfx_list: int
 
-    def __init__(self, file, scale):
-        self.file = file
-        self.main_header = self.upt(0, ">8L", 32)
+    @property
+    def gfx_lists(self):
+        return [self.gfx_list]
+
+
+# takes binary input and makes geo block data
+class GeoBinary(KCS_BinProcess):
+    _Vec3 = namedtuple("Vec3", "x y z")
+
+    def __init__(self, bin_file: BinaryIO, scale):
+        self.bin_file = bin_file
+        self.main_header = self.unpack_type_kcs(0, ">8L")
         self.scale = scale
 
     def decode_geo_block(self):
         self.get_tex_scrolls()
-        self.DLs = (
-            dict()
-        )  # this is also in layouts, but I want it raw here to print in RAM order, and in layouts to analyze in the processed order
-        self.render_mode = self.main_header[2]
-        self._render_mode_map[self.render_mode](self)
+        # extract layout, and entry pts
+        self.get_gfx_data(self.main_header[2])
         # get vtx and img refs null terminated arrays
         self.get_refs()
         self.get_anims()
@@ -371,96 +372,58 @@ class GeoBinary(BinProcess):
         if self.main_header[1]:
             start = self.main_header[1]
             # get header of POINTERS
-            self.tex_header = self.get_referece_list(start, stop=0x99999999)
+            self.tex_header = self.get_referece_list(start, stop=ARR_TERMINATOR)
             self.tex_scrolls = {}
-            for p in self.tex_header:
-                if p and p != 0x99999999:
-                    self.tex_scrolls[p] = Tex_Scroll(self.get_referece_list(p, stop=0x99999999), self.file, p)
-            # sort scrolls
+            for ptr in self.tex_header:
+                if ptr and ptr != ARR_TERMINATOR:
+                    self.tex_scrolls[ptr] = Tex_Scroll(
+                        self.get_referece_list(ptr, stop=ARR_TERMINATOR), self.bin_file, ptr
+                    )
+            # sort scrolls, this makes them export to c in order for matching
             self.tex_scrolls = self.sort_dict(self.tex_scrolls)
 
     # anims are bank indices
     def get_anims(self):
-        num = self.main_header[5]
+        num_indices = self.main_header[5]
         start = self.seg2phys(self.main_header[6])
-        self.anims = self.get_BI_pairs(start, num=num)
+        self.anims = self.get_bank_index_pairs(start, num_indices=num_indices)
 
     # both types of refs are null terminated lists
     def get_refs(self):
         self.img_refs = self.get_referece_list(self.main_header[3])
         self.vtx_refs = self.get_referece_list(self.main_header[4])
 
-    # no layout, just a single DL
-    def decode_layout_13(self):
-        L = FauxLayout(self.seg2phys(self.main_header[0]))
-        L.eval_dl_segptrs = [L.ptr]
-        self.layouts = [L]
-        self.decode_f3d_bin(L)
-        Vert_End = L.ptr[0]
-        self.decode_vertices(32, Vert_End)
+    def get_gfx_data(self, render_mode: int):
+        """get gfx data which contains layouts, ptrs to display lists, and higher tier structures
+        Vertices end location are defined by the smallest dl ptr, e.g. display list start section
+        render mode 0x13 & 0x14 have no layouts, they just point directly to dl data
+        """
+        render_mode_map = {
+            0x13: (self.get_gfx_no_layout, None),  # no layout, just a single DL
+            0x14: (self.get_gfx_no_layout, self.decode_entry),  # no layouts, just an entry point
+            0x17: (self.get_gfx_and_layouts, None),  # layouts point to DL
+            0x18: (self.get_gfx_and_layouts, self.decode_entry),  # layouts point to entry point
+            0x1B: (self.get_gfx_and_layouts, self.decode_dl_pair),  # layout points to pair of DLs
+            0x1C: (self.get_gfx_and_layouts, self.decode_entry_dbl),  # layout points to entry point with pair of DL
+        }
+        ly_type_func, decode_func = render_mode_map.get(render_mode)
+        ly_type_func(decode_func)
 
-    # no layouts, just an entry point
-    def decode_layout_14(self):
-        L = FauxLayout(self.seg2phys(self.main_header[0]))
-        self.decode_entry(L)
-        self.layouts = [L]
-        self.decode_f3d_bin(L)
-        Vert_End = L.ptr[0]
-        self.decode_vertices(32, Vert_End)
+    def get_gfx_no_layout(self, decode_func: callable):
+        layout = FauxLayout(self.seg2phys(self.main_header[0]))
+        if decode_func:
+            decode_func(layout)
+        else:
+            layout.entries = [FauxEntry(layout.ptr)]  # ptr is singular gfx list
+        self.layouts = [layout]
 
-    # layouts point to DL
-    def decode_layout_17(self):
+    def get_gfx_and_layouts(self, decode_func: callable):
         self.get_layouts()
-        starts = []
-        for l in self.layouts:
-            if l.ptr and (l.ptr >> 24) == 0x04:
-                l.eval_dl_segptrs = [l.ptr]
-                starts.extend(self.decode_f3d_bin(l))
-        if starts:
-            Vert_End = min(starts)
-            self.decode_vertices(32, Vert_End)
-
-    # layouts point to entry point
-    def decode_layout_18(self):
-        self.get_layouts()
-        starts = []
-        for l in self.layouts:
-            if l.ptr and (l.ptr >> 24) == 0x04:
-                self.decode_entry(l)
-                starts.extend(self.decode_f3d_bin(l))
-        if starts:
-            Vert_End = min(starts)
-            self.decode_vertices(32, Vert_End)
-
-    # layout points to pair of DLs
-    def decode_layout_1B(self):
-        self.get_layouts()
-        starts = []
-        for l in self.layouts:
-            if l.ptr and (l.ptr >> 24) == 0x04:
-                self.decode_dl_pair(l)
-                starts.extend(self.decode_f3d_bin(l))
-        if starts:
-            Vert_End = min(starts)
-            self.decode_vertices(32, Vert_End)
-
-    # layout points to entry point with pair of DL
-    def decode_layout_1C(self):
-        self.get_layouts()
-        starts = []
-        for l in self.layouts:
-            if l.ptr and (l.ptr >> 24) == 0x04:
-                self.decode_entry_dbl(l)
-                starts.extend(self.decode_f3d_bin(l))
-        if starts:
-            Vert_End = min(starts)
-            self.decode_vertices(32, Vert_End)
-
-    def decode_layout(self, start, index=None):
-        start = self.seg2phys(start)
-        LY = self.upt(start, ">2HL9f", 0x2C)
-        v = self._Vec3._make
-        return Layout(*LY[0:3], v(LY[3:6]), v(LY[6:9]), v(LY[9:12]), index=index)
+        for layout in self.layouts:
+            if layout.has_data and decode_func:
+                decode_func(layout)
+            elif layout.has_data and not decode_func:
+                layout.entries = [FauxEntry(layout.ptr)]  # ptr is singular gfx list
 
     def get_layouts(self):
         self.layouts = [
@@ -477,146 +440,46 @@ class GeoBinary(BinProcess):
                 if new_ly.flag & 0x8000:
                     break
 
-    # has to be after func declarations
-    _render_mode_map = {
-        0x13: decode_layout_13,
-        0x14: decode_layout_14,
-        0x17: decode_layout_17,
-        0x18: decode_layout_18,
-        0x1B: decode_layout_1B,
-        0x1C: decode_layout_1C,
-    }
+    def decode_layout(self, start: int, index=None):
+        start = self.seg2phys(start)
+        # TODO replace with unpact struct
+        LY = self.unpack_type_kcs(start, ">2HL9f")
+        v = self._Vec3._make
+        return Layout(*LY[0:3], v(LY[3:6]), v(LY[6:9]), v(LY[9:12]), index=index)
 
     def decode_dl_pair(self, ly: Layout):
-        ly.eval_dl_segptrs = []  # just a literal list of ptrs
-        ptrs = self.upt(self.seg2phys(ly.ptr), ">2L", 8)
-        for ptr in ptrs:
-            if ptr:
-                ly.eval_dl_segptrs.append(ptr)
-        ly.DL_Pair = ptrs
+        ly.entries = [DLPair(*self.unpack_type_kcs(self.seg2phys(ly.ptr), ">2L"))]
+        return
 
     def decode_entry_dbl(self, ly: Layout):
         x = 0
         start = self.seg2phys(ly.ptr)
-        ly.entry_dbls = []
-        ly.eval_dl_segptrs = []  # just a literal list of ptrs
         while True:
-            mark, *ptrs = self.upt(start + x, ">3L", 12)
-            ly.entry_dbls.append((mark, ptrs))
-            if mark == 4:
+            entry = EntryDouble(*self.unpack_type_kcs(start + x, ">3L"))
+            ly.entries.append(entry)
+            if entry.mark == 4:
                 return
-            else:
-                for ptr in ptrs:
-                    if ptr:
-                        ly.eval_dl_segptrs.append(ptr)
             x += 12
             # shouldn't execute
             if x > 120:
                 print("your while loop is broken in GeoBinary.decode_entry")
                 break
+        return
 
     def decode_entry(self, ly: Layout):
         x = 0
         start = self.seg2phys(ly.ptr)
-        ly.entry_pts = []  # the actual entry pt raw data
-        ly.eval_dl_segptrs = []  # just a literal list of ptrs
         while True:
-            mark, ptr = self.upt(start + x, ">2L", 8)
-            ly.entry_pts.append((mark, ptr))
-            if mark == 4:
+            entry = EntryPoint(*self.unpack_type_kcs(start + x, ">2L"))
+            ly.entries.append(entry)
+            if entry.mark == 4:
                 return
-            if ptr == 0:
-                continue
-            else:
-                ly.eval_dl_segptrs.append(ptr)
             x += 8
             # shouldn't execute
             if x > 80:
                 print("your while loop is broken in GeoBinary.decode_entry")
                 break
-
-    # gonna use a module for this
-    def decode_f3d_bin(self, ly: Layout):
-        DLs = {}
-        self.vertices = []
-        starts = []
-        ly.entry = ly.eval_dl_segptrs[
-            :
-        ]  # create shallow copy, use this for analyzing DL, while DL ptrs will be a dict including jumped to DLs
-        for dl in ly.eval_dl_segptrs:
-            start = self.seg2phys(dl)
-            starts.append(start)
-            f3d = self.decode_dl_bin(start, ly)
-            self.DLs[dl] = f3d
-            DLs[dl] = f3d
-        ly.DLs = DLs
-        return starts
-
-    def eval_dl_segptr(self, num):
-        if num >> 24 == 0xE:
-            return None
-        else:
-            return num
-
-    def decode_dl_bin(self, start, ly: Layout):
-        DL = []
-        x = 0
-        while True:
-            cmd = self.get_f3d_cmd(self.file[start + x : start + x + 8])
-            x += 8
-            if not cmd:
-                continue
-            name, args = self.split_args(cmd)
-            # check for multi length cmd (branchZ and tex rect generally)
-            extra = f3dex2.check_double_cmd(name)
-            if extra:
-                name, args = f3dex2.fix_multi_cmd(self.file[start + x : start + x + extra], name, args)
-                x += extra
-            # adjust vertex pointer so it is an index into vert arr
-            if name == "gsSPVertex":
-                args[0] = str(self.seg2phys(int(args[0]) - 0x20) // 0x10)
-            # check for flow control
-            if name == "gsSPEndDisplayList":
-                break
-            elif name == "gsSPDisplayList":
-                ptr = self.eval_dl_segptr(int(args[0]))
-                if ptr:
-                    ly.eval_dl_segptrs.append(ptr)
-                DL.append((name, args))
-                continue
-            elif name == "gsSPBranchLessZraw":
-                ptr = self.eval_dl_segptr(int(args[0]))
-                if ptr:
-                    ly.eval_dl_segptrs.append(ptr)
-                DL.append((name, args))
-                continue
-            elif name == "gsSPBranchList":
-                ptr = self.eval_dl_segptr(int(args[0]))
-                if ptr:
-                    ly.eval_dl_segptrs.append(ptr)
-                DL.append((name, args))
-                break
-            # check for manual stop
-            if ly.stop and start + x + 8 > ly.stop:
-                break
-            DL.append((name, args))
-        DL.append((name, args))
-        return DL
-
-    @lru_cache(maxsize=32)  # will save lots of time with repeats of tri calls
-    def get_f3d_cmd(self, bin):
-        return f3dex2.Ex2String(bin)
-
-    def split_args(self, cmd):
-        filt = "\(.*\)"
-        a = re.search(filt, cmd)
-        return cmd[: a.span()[0]], cmd[a.span()[0] + 1 : a.span()[1] - 1].split(",")
-
-    def decode_vertices(self, start, end):
-        self.vertices = Vertices()
-        for i in range(start, end, 16):
-            v = self.upt(i, ">6h4B", 16)
-            self.vertices._make(v)
+        return
 
 
 # interim between bpy props and geo blocks, used for importing and exporting
@@ -645,26 +508,6 @@ class BpyGeo:
             bpy.ops.object.mode_set(mode="EDIT")
             bpy.ops.mesh.remove_doubles()
             bpy.ops.object.mode_set(mode="OBJECT")
-
-    def update_transform_stack(
-        self, layout: Layout, transform_stack: list[bpy.types.Object, Matrix], stack_index: int, stack_item: Any
-    ):
-        # set the transform
-        cur_transform = Matrix.LocRotScale(layout.translation, Euler(layout.rotation), layout.scale)
-
-        depth = layout.depth & 0xFF
-
-        # adjust stack
-        if depth >= stack_index:
-            transform_stack.append([])
-            stack_index = depth + 1
-        else:
-            transform_stack = transform_stack[: depth + 2]
-            stack_index = depth + 1
-        # change the top of the stack to be the parent @ layout transform
-        cur_transform = transform_stack[stack_index - 1][1] @ cur_transform
-        transform_stack[stack_index] = [stack_item, cur_transform]
-        return transform_stack, stack_index
 
     def add_bone_with_transform(self, cur_transform: Matrix, name: str, parent_bone: str):
         self.enter_edit_mode(self.rt)
@@ -708,7 +551,7 @@ class BpyGeo:
                     mesh, last_mat = prev
                 else:
                     (layout.vertices, layout.Triangles) = kcs_f3d.get_data_from_dl(cls, layout, last_mat=last_mat)
-                    last_mat = kcs_f3d.LastMat
+                    last_mat = kcs_f3d.last_mat
                     mesh = bpy.data.meshes.new(layout_name)
                     mesh.from_pydata(layout.vertices, [], layout.Triangles)
                     # add model to dict
@@ -743,47 +586,6 @@ class BpyGeo:
         # armature deform
         mod = mesh_objs[0].modifiers.new("deform", "ARMATURE")
         mod.object = self.rt
-
-    def write_bpy_gfx_from_geo(self, name: str, cls: GeoBinary, tex_path: Path, collection: bpy.types.Collection):
-        # for now, do basic import, each layout is an object
-        transform_stack: list[bpy.types.Object, Matrix] = [[self.rt, yUpToZUp]]
-        stack_index = 0  # everything will go on root
-        last_mat = None
-        # create dict of models so I can reuse model dat as needed (usually for blocks)
-        parsed_models = dict()
-        kcs_f3d = KCS_F3d()
-        for i, layout in enumerate(cls.layouts):
-            if (layout.depth & 0xFF) == 0x12:
-                break
-            # mesh object
-            if layout.ptr:
-                prev = parsed_models.get(layout.ptr)
-                # model was already imported, reuse data block with new obj
-                if prev:
-                    mesh, last_mat = prev
-                else:
-                    (layout.vertices, layout.Triangles) = kcs_f3d.get_data_from_dl(cls, layout, last_mat=last_mat)
-                    last_mat = kcs_f3d.LastMat
-                    mesh = bpy.data.meshes.new(f"{name} {layout.depth&0xFF} {i}")
-                    mesh.from_pydata(layout.vertices, [], layout.Triangles)
-                    # add model to dict
-                    parsed_models[layout.ptr] = (mesh, last_mat)
-                obj = bpy.data.objects.new(f"{name} {layout.depth&0xFF} {i}", mesh)
-                collection.objects.link(obj)
-                # set KCS props of obj
-                obj.KCS_mesh.mesh_type = "Graphics"
-                self.apply_mesh_dat_to_obj(kcs_f3d, obj, mesh, tex_path, cleanup=bpy.context.scene.KCS_scene.clean_up)
-            # empty transform
-            else:
-                obj = make_empty(f"{name} {layout.depth} {i}", "PLAIN_AXES", collection)
-                # set KCS props of obj
-                obj.KCS_mesh.mesh_type = "Graphics"
-
-            transform_stack, stack_index = self.update_transform_stack(layout, transform_stack, stack_index, obj)
-            cur_transform = transform_stack[stack_index][1]
-
-            parentObject(transform_stack[stack_index - 1][0], obj, keep=1)
-            obj.matrix_world = cur_transform * (1 / self.scale)
 
     # create the fModel cls and populate it with layouts based on child objects
     def init_fModel_from_bpy(self):
@@ -889,7 +691,7 @@ class EntryEnums(enum.Enum):
 
 
 # holds a list of DL ptrs
-class EntryPoint(BinWrite):
+class KCS_EntryPoint(KCS_BinWrite):
     def __init__(self, fMeshes: list[FMesh], index: int = 0):
         self.fMeshes = fMeshes
         self.targets = []
@@ -924,7 +726,7 @@ class EntryPoint(BinWrite):
 
 
 # subclassed to manage pointers when writing
-class KCS_GFXList(GfxList, BinWrite):
+class KCS_GFXList(GfxList, KCS_BinWrite):
     def __init__(self, name, tag, DLFormat):
         super().__init__(name, tag, DLFormat)
         self.symbol_init()
@@ -942,7 +744,7 @@ class KCS_GFXList(GfxList, BinWrite):
 
 # a data class that will hold various primitive geo classes and then write them out to files
 # population of the classes will be done by BpyGeo or GeoBinary
-class KCS_fModel(FModel, BinWrite):
+class KCS_fModel(FModel, KCS_BinWrite):
     def __init__(self, rt: bpy.types.Object, write_tex_to_png: bool, name="Kirby"):
         super().__init__("F3DEX2/LX2", False, name, DLFormat.Static, GfxMatWriteMethod.WriteAll)
         self.rt = rt
@@ -1041,7 +843,7 @@ class KCS_fModel(FModel, BinWrite):
 
 
 # subclassed to manage pointers when writing, and for dynamic DLs with scrolls
-class KCS_fMesh(FMesh, BinWrite):
+class KCS_fMesh(FMesh, KCS_BinWrite):
     def __init__(self, name, dlFormat: DLFormat):
         self.name = name
         # GfxList
@@ -1090,15 +892,80 @@ def export_geo_c(name: str, obj: bpy.types.Object, context: bpy.types.Context):
     blend_geo.cleanup_fModel(fModel)  # processing of bpy data is done
     fModel.process_layouts()
     cData = fModel.to_c()
-    with open(f"{name}.c", "w") as file:
-        file.write(cData.source)
-    with open(f"{name}.h", "w") as file:
-        file.write(cData.header)
+    with open(f"{name}.c", "w") as c_file:
+        c_file.write(cData.source)
+    with open(f"{name}.h", "w") as c_file:
+        c_file.write(cData.header)
 
 
 # ------------------------------------------------------------------------
 #    Importer
 # ------------------------------------------------------------------------
+
+
+# TODO organize this better
+def update_transform_stack(
+    layout: Layout, transform_stack: list[bpy.types.Object, Matrix], stack_index: int, stack_item: Any
+):
+    # set the transform
+    cur_transform = Matrix.LocRotScale(layout.translation, Euler(layout.rotation), layout.scale)
+
+    depth = layout.depth & 0xFF
+
+    # adjust stack
+    if depth >= stack_index:
+        transform_stack.append([])
+        stack_index = depth + 1
+    else:
+        transform_stack = transform_stack[: depth + 2]
+        stack_index = depth + 1
+    # change the top of the stack to be the parent @ layout transform
+    cur_transform = transform_stack[stack_index - 1][1] @ cur_transform
+    transform_stack[stack_index] = [stack_item, cur_transform]
+    return transform_stack, stack_index
+
+
+# import a model
+def write_geo_to_bpy(root, scale, name: str, geo: GeoBinary, tex_path: Path, collection: bpy.types.Collection):
+    # for now, do basic import, each layout is an object
+    transform_stack: list[bpy.types.Object, Matrix] = [[root, yUpToZUp]]
+    stack_index = 0  # everything will go on root
+    last_mat = None
+    # create dict of models so I can reuse model dat as needed (usually for blocks)
+    meshes = dict()
+    kcs_f3d = KCS_F3d(geo.bin_file)
+    for i, layout in enumerate(geo.layouts):
+        if (layout.depth & 0xFF) == 0x12:
+            break
+        # mesh object
+        if layout.ptr:
+            prev = meshes.get(layout.ptr)
+            # model was already imported, reuse data block with new obj
+            if prev:
+                mesh, last_mat = prev
+            else:
+                (layout.vertices, layout.triangles) = kcs_f3d.get_data_from_dl(geo, layout, last_mat=last_mat)
+                last_mat = kcs_f3d.last_mat
+                mesh = bpy.data.meshes.new(f"{name} {layout.depth&0xFF} {i}")
+                mesh.from_pydata(layout.vertices, [], layout.triangles)
+                # add model to dict
+                meshes[layout.ptr] = (mesh, last_mat)
+            obj = bpy.data.objects.new(f"{name} {layout.depth&0xFF} {i}", mesh)
+            collection.objects.link(obj)
+            # set KCS props of obj
+            obj.KCS_mesh.mesh_type = "Graphics"
+            kcs_f3d.apply_f3d_mesh_dat(obj, mesh, tex_path, cleanup=bpy.context.scene.KCS_scene.clean_up)
+        # empty transform
+        else:
+            obj = make_empty(f"{name} {layout.depth} {i}", "PLAIN_AXES", collection)
+            # set KCS props of obj
+            obj.KCS_mesh.mesh_type = "Graphics"
+
+        transform_stack, stack_index = update_transform_stack(layout, transform_stack, stack_index, obj)
+        cur_transform = transform_stack[stack_index][1]
+
+        parentObject(transform_stack[stack_index - 1][0], obj, keep=1)
+        obj.matrix_world = cur_transform * (1 / scale)
 
 
 def import_geo_bin_anims(bin_file: Path, context: bpy.types.Context, base_path: Path, name: str):
@@ -1128,17 +995,14 @@ def import_geo_bin(bin_file: Path, context: bpy.types.Context, name: str, path: 
         context.scene.collection.children.link(gfx_collection)
     else:
         gfx_collection = context.scene.collection
-    if context.scene.KCS_scene.import_armature:
+
+    # write the data out to blender
+    if context.scene.KCS_scene.import_armature and False:
         root = bpy.data.objects.new(name, bpy.data.armatures.new(name))
         gfx_collection.objects.link(root)
         root.data.display_type = "BBONE"
+        write.write_bpy_armature_from_geo("geo", geo_block, path, gfx_collection)
     else:
         root = make_empty(name, "PLAIN_AXES", gfx_collection)
         root.KCS_obj.KCS_obj_type = "Graphics"
-
-    # write the data out to blender
-    write = BpyGeo(root, context.scene.KCS_scene.scale)
-    if context.scene.KCS_scene.import_armature:
-        write.write_bpy_armature_from_geo("geo", geo_block, path, gfx_collection)
-    else:
-        write.write_bpy_gfx_from_geo("geo", geo_block, path, gfx_collection)
+        write_geo_to_bpy(root, context.scene.KCS_scene.scale, "geo", geo_block, path, gfx_collection)

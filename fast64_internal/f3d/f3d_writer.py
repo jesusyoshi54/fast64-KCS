@@ -1772,7 +1772,6 @@ def saveOtherModeLDefinitionIndividual(fMaterial, settings, defaults, defaultRen
         if fMaterial.revert is not None:
             fMaterial.revert.commands.append(DPSetPrimDepth())
 
-
     if settings.set_rendermode:
         flagList, blender = getRenderModeFlagList(settings, fMaterial)
         renderModeSet = DPSetRenderMode(flagList, blender)

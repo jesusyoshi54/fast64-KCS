@@ -4,6 +4,9 @@
 
 HS = 0x80057DB0
 
+ARR_TERMINATOR = 0x99999999
+BI_STOP = [0x9999, 0x9999]
+
 # type dicts for writing to file only
 # values are (data type, then name, is arr (only as needed))
 

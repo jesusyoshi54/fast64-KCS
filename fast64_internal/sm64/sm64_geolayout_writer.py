@@ -513,7 +513,6 @@ def convertArmatureToGeolayout(armatureObj, obj, convertTransformMatrix, camera,
             convertTextureData,
         )
 
-
     children = meshGeolayout.nodes
     meshGeolayout.nodes = []
     for child in children:
@@ -1868,7 +1867,6 @@ def processBone(
 
     if not isinstance(transformNode.node, SwitchNode):
         if len(bone.children) > 0:
-
             # Handle child nodes
             # nonDeformTransformData should be modified to be sent to children,
             # otherwise it should not be modified for parent.

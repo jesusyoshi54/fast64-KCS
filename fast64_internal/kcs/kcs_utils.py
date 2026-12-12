@@ -11,6 +11,7 @@ from time import time
 from pathlib import Path
 from typing import TextIO, BinaryIO, Sequence, NamedTuple
 
+from ..utility_importer import *
 from ..utility import (
     rotate_quat_blender_to_n64,
     rotate_quat_n64_to_blender,
@@ -129,53 +130,39 @@ class StructContainer:
 
 
 # just a base class that holds some binary processing
-class BinProcess:
-    def upt(self, offset: int, type_string: str, length: int, iter: bool = False):
-        a = struct.unpack(type_string, self.file[offset : offset + length])
-        if iter:
-            return a
-        if len(a) == 1:
-            return a[0]
-        else:
-            return a
-
-    def unpack_struct(self, start: int, struct_dict: dict):
-        buffer = []
-        for offset, (type_string, length) in struct_dict.items():
-            val = struct.unpack(type_string, self.file[start + offset : start + offset + length])
-            if len(val) == 1:
-                buffer.append(val[0])
-            else:
-                buffer.append(val)
-        return buffer
+class KCS_BinProcess(BinProcess):
+    def unpack_type_kcs(self, offset: int, unpack_str: str):
+        return super().unpack_type(self.bin_file, offset, unpack_str, make_str=False)
 
     @staticmethod
-    def seg2phys(num: int):
-        if num >> 24 == 4:
-            return num & 0xFFFFFF
+    def seg2phys(ptr: int) -> int:
+        if ptr >> 24 == 4:
+            return ptr & 0xFFFFFF
         else:
-            return num
+            return ptr
 
-    def get_BI_pairs(self, start: int, num: int = 9999, stop: tuple = (0, 0)):
-        pairs = []
-        for i in range(num):
-            BI = self.upt(start + 4 * i, ">HH", 4)
-            pairs.append(BI)
-            if stop == BI:
+    def get_bank_index_pairs(self, start: int, num_indices: int = 9999, stop: tuple = (0, 0)):
+        """Gets a list of bank indices which ends in a NULL ptr or alternative terminator"""
+        bank_index_pairs = []
+        for i in range(num_indices):
+            bank_index = self.unpack_type_kcs(start + 4 * i, ">HH")
+            bank_index_pairs.append(bank_index)
+            if stop == bank_index:
                 break
-        return pairs
+        return bank_index_pairs
 
     def get_referece_list(self, start: int, stop: int = 0):
+        """Gets a list of pointers which ends in a NULL ptr or alternative terminator"""
         x = 0
         start = self.seg2phys(start)
-        ref = []
-        r = self.upt(start, ">L", 4)
-        while r != stop:
+        ref_list = []
+        cur_ref = self.unpack_type_kcs(start, ">L")
+        while cur_ref != stop:
             x += 4
-            ref.append(r)
-            r = self.upt(start + x, ">L", 4)
-        ref.append(r)
-        return ref
+            ref_list.append(cur_ref)
+            cur_ref = self.unpack_type_kcs(start + x, ">L")
+        ref_list.append(cur_ref)
+        return ref_list
 
     def sort_dict(self, dictionary: dict):
         return {k: dictionary[k] for k in sorted(dictionary.keys())}
@@ -183,7 +170,7 @@ class BinProcess:
 
 # this class writes bin data out from within the class
 # taken from level splitting tools, staged to be rewritten for blender specifically
-class BinWrite:
+class KCS_BinWrite:
     def symbol_init(self):
         if not hasattr(self, "ptrManager"):
             self.ptrManager = PointerManager()

@@ -20,6 +20,7 @@ from .kcs_data import (
     anim_cmd_enums,
 )
 
+from ..utility_importer import *
 from ..utility import (
     propertyGroupGetEnums,
     yUpToZUp,
