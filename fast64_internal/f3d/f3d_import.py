@@ -433,10 +433,15 @@ class Mat:
         return None
 
     def load_texture_png_KCS(self, path: Path, tex: Texture):
-        img = path / f"bank_{tex.kcs_tex_bank}" / tex.kcs_tex_index / f"image.{tex.eval_texture_format().lower()}.png"
-        image = bpy.data.images.get(str(img))
-        if not image and img.exists():
-            return bpy.data.images.load(filepath=str(img))
+        img_path = (
+            path / f"bank_{tex.kcs_tex_bank}" / tex.kcs_tex_index / f"image.{tex.eval_texture_format().lower()}.png"
+        )
+        img_name = f"kcs_png_{tex.kcs_tex_bank}_{tex.kcs_tex_index}"
+        image = bpy.data.images.get(str(img_name))
+        if not image and img_path.exists():
+            image = bpy.data.images.load(filepath=str(img_path))
+            image.name = str(img_name)
+            return image
         else:
             return image
 

@@ -39,7 +39,7 @@ from ..utility import (
     PluginError,
 )
 from ..f3d.f3d_bleed import BleedGraphics
-from ..f3d.f3d_import import Tile, Texture, Mat, DL
+from ..f3d.f3d_import import Tile, Texture, Mat, DL, TexBase
 from ..f3d.f3d_writer import (
     getInfoDict,
     saveStaticModel,
@@ -191,12 +191,11 @@ class KCS_F3d(DL):
             self.last_mat = Mat()
         else:
             self.last_mat = last_mat
+        self.init_stream()
         for entry in layout.entries:
-            print(entry)
             for gfx_list in entry.gfx_lists:
                 if gfx_list:
-                    print(hex(gfx_list))
-                    self.parse_stream_DL(self.seg2phys(gfx_list))
+                    self.continue_stream_DL(self.seg2phys(gfx_list))
         return (self.Verts, self.Tris)
 
     def gsSPBranchList(self, macro: Macro):
@@ -222,7 +221,6 @@ class KCS_F3d(DL):
         return self._continue_parse
 
     def gsSPDisplayListBin(self, macro: Macro):
-        # print(macro)
         seg4_ptr = self.seg2phys(macro.args[2])
         if seg4_ptr >> 24 != 0xE:
             self.reset_parser(seg4_ptr)
@@ -238,6 +236,37 @@ class KCS_F3d(DL):
         fmt = macro.args[0]
         siz = macro.args[1]
         self.last_mat.loadtex = Texture(tex_img, fmt, siz)
+        return self._continue_parse
+
+    # with how kirby likes use clamp and change every primitives tile size for UV mapping instead
+    # of working like a normal game, the old formulation has material bloat
+    # so instead I'm going to fake out the material and be slightly inaccurate
+    def gsDPSetTileSize(self, macro: Macro):
+        # self.NewMat = 1 get rid of this
+        tile = self.last_mat.tiles[TexBase.parse_tile_enum(self.f3d_gbi, macro.args[0])]
+        tile.Slow = tile.parse_image_frac(macro.args[1])
+        tile.Tlow = tile.parse_image_frac(macro.args[2])
+        tile.Shigh = tile.parse_image_frac(macro.args[3])
+        tile.Thigh = tile.parse_image_frac(macro.args[4])
+        return self._continue_parse
+
+    # get rid of clamp because it will look like trash in fast64 given above situation
+    def gsDPSetTile(self, macro: Macro):
+        # self.NewMat = 1 same reason as above
+        tile = self.last_mat.tiles[TexBase.parse_tile_enum(self.f3d_gbi, macro.args[4])]
+        tile.tmem = hexOrDecInt(macro.args[3])
+        tile.fmt = macro.args[0].strip()
+        tile.siz = macro.args[1].strip()
+        tile.Tflags = tile.parse_tile_flags(macro.args[6].strip().replace("2", "0"))
+        tile.TMask = tile.parse_tile_enum(self.f3d_gbi, macro.args[7])
+        tile.TShift = tile.parse_tile_enum(self.f3d_gbi, macro.args[8])
+        tile.Sflags = tile.parse_tile_flags(macro.args[9].strip().replace("2", "0"))
+        tile.SMask = tile.parse_tile_enum(self.f3d_gbi, macro.args[10])
+        tile.SShift = tile.parse_tile_enum(self.f3d_gbi, macro.args[11])
+        # on a render tile 4 bit textures will change their size here
+        tex = self.last_mat.tmem.get(tile.tmem, None)
+        if tex:
+            tex.siz = tile.siz
         return self._continue_parse
 
     def seg2phys(self, num):
