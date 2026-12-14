@@ -10,6 +10,7 @@ from mathutils import Vector, Euler, Matrix
 from collections import namedtuple
 from dataclasses import dataclass
 from copy import deepcopy
+from re import findall
 from numbers import Number
 from collections.abc import Sequence
 
@@ -275,8 +276,7 @@ class Mat:
         self.set_tex = False
         self.other_mode = dict()
         self.num_lights = 1
-        self.other_mode = dict()
-        self.light_col = dict()
+        self.light_col = {}
         self.ambient_light = tuple()
         self.name = None
         if not layer:
@@ -303,8 +303,8 @@ class Mat:
             f3d.combiner1.B_alpha,
             f3d.combiner1.C_alpha,
             f3d.combiner1.D_alpha,
-            f3d.rdp_settings.render_mode.rendermode_preset_cycle_1,
-            f3d.rdp_settings.render_mode.rendermode_preset_cycle_2,
+            f3d.rdp_settings.rendermode_preset_cycle_1,
+            f3d.rdp_settings.rendermode_preset_cycle_2,
             f3d.rdp_settings.g_lighting,
             f3d.rdp_settings.g_shade,
             f3d.rdp_settings.g_shade_smooth,
@@ -365,6 +365,7 @@ class Mat:
             return None
         # TODO make kirby specific implementation
         return self.load_texture_png_KCS(path, tex)
+
         tex_img = textures.get(tex.tex_img)
         if tex_img and "#include" in tex_img[0]:
             return self.load_texture_png(force_new_tex, textures, path, tex)
@@ -548,9 +549,6 @@ class Mat:
             f3d.prim_lod_min = int(prim[0])
             f3d.prim_lod_frac = int(prim[1])
             f3d.prim_color = self.convert_color(prim[-4:])
-        if hasattr(self, "blend_color"):
-            f3d.set_blend = True
-            f3d.blend_color = self.convert_color(self.blend_color[-4:])
 
     def set_tex_scale(self, f3d: F3DMaterialProperty):
         if self.set_tex:
@@ -689,7 +687,6 @@ class DL(DataParser):
         self.Ambient_t = {}
         self.Lights = {}
         self.Textures = {}
-        self.VertBuff = [None] * 32  # if None vert is unloaded
         self.NewMat = 1
         self.f3d_gbi = get_F3D_GBI()  # make sure to set this to the right version for your game!
         self.setup_unpack_dicts()
@@ -1124,6 +1121,7 @@ class DL(DataParser):
     def f3d_g_vertex_parse(self, args: list[int]):
         return [args[0] + 1, *args[1:]]
 
+
     def gsSPVertexBinEx2(self, macro: Macro):
         length = macro.args[0]
         start = macro.args[1] - length
@@ -1140,6 +1138,7 @@ class DL(DataParser):
         self.VCs.extend([v[6:10] for v in v_data])
         self.LastLoad = length
         return self._continue_parse
+
 
     def gsSPVertexBin(self, macro: Macro):
         start = macro.args[1]

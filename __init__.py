@@ -72,7 +72,7 @@ from .fast64_internal.gltf_extension import (
 # info about add on
 bl_info = {
     "name": "Fast64",
-    "version": (2, 6, 1),
+    "version": (2, 8, 0),
     "author": "kurethedead",
     "location": "3DView",
     "description": "Plugin for exporting F3D display lists and other game data related to Nintendo 64 games.",
@@ -468,17 +468,6 @@ def set_game_defaults(scene: bpy.types.Scene, set_ucode=True):
 def gameEditorUpdate(scene: bpy.types.Scene, _context):
     game_data.update(scene.gameEditorMode)
     set_game_defaults(scene)
-
-    # reset `currentCutsceneIndex` when switching games
-    if scene.gameEditorMode in {"OOT", "MM"}:
-        for scene_obj in bpy.data.objects:
-            scene_obj.ootAlternateSceneHeaders.currentCutsceneIndex = game_data.z64.cs_index_start
-
-            if scene_obj.type == "EMPTY" and scene_obj.ootEmptyType == "Scene":
-                room_obj_list = getObjectList(scene_obj.children_recursive, "EMPTY", "Room")
-
-                for room_obj in room_obj_list:
-                    room_obj.ootAlternateRoomHeaders.currentCutsceneIndex = game_data.z64.cs_index_start
 
 
 # called on add-on enabling

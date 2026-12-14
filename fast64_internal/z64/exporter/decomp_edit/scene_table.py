@@ -4,7 +4,9 @@ import bpy
 from dataclasses import dataclass, field
 from typing import Optional
 from ....utility import PluginError, writeFile
-from ...constants import ootEnumSceneID, ootSceneNameToID
+from ...utility import is_oot_features
+from ....game_data import game_data
+from ...constants import ootEnumSceneID, ootSceneNameToID, mm_enum_scene_id, mm_scene_name_to_id
 
 ADDED_SCENES_COMMENT = "// Added scenes"
 
@@ -13,8 +15,13 @@ def get_original_index(enum_value: str) -> Optional[int]:
     """
     Returns the original index of a specific scene
     """
+    if game_data.z64.is_oot():
+        enum_scene_id = ootEnumSceneID
+    else:
+        enum_scene_id = mm_enum_scene_id
+
     for index, scene_enum in enumerate(
-        [elem[0] for elem in ootEnumSceneID[1:]]
+        [elem[0] for elem in enum_scene_id[1:]]
     ):  # ignore first value in array ('Custom')
         if scene_enum == enum_value:
             return index
@@ -22,7 +29,16 @@ def get_original_index(enum_value: str) -> Optional[int]:
 
 
 def get_scene_enum_from_name(scene_name: str):
-    return ootSceneNameToID.get(scene_name, f"SCENE_{scene_name.upper()}")
+    if game_data.z64.is_oot():
+        return ootSceneNameToID.get(scene_name, f"SCENE_{scene_name.upper()}")
+    else:
+        return mm_scene_name_to_id.get(scene_name, f"SCENE_{scene_name.upper()}")
+
+
+def get_parsed_line(line: str, macro_start: str):
+    # remove the index and the macro's name with the parenthesis
+    index = line.index(macro_start) + len(macro_start)
+    return line[index:].removesuffix(")")
 
 
 @dataclass
@@ -36,41 +52,70 @@ class SceneTableEntry:
     draw_config: str  # scene draw config index
     unk1: str
     unk2: str
+    is_unset: bool
+
+    @staticmethod
+    def from_unset(original_line: str):
+        macro_start = "DEFINE_SCENE_UNSET("
+
+        if macro_start in original_line:
+            return SceneTableEntry(None, None, get_parsed_line(original_line, macro_start), None, None, None, True)
+        else:
+            raise PluginError("ERROR: This line is not a scene table entry! " + repr(original_line))
 
     @staticmethod
     def from_line(original_line: str):
         macro_start = "DEFINE_SCENE("
 
         if macro_start in original_line:
-            # remove the index and the macro's name with the parenthesis
-            index = original_line.index(macro_start) + len(macro_start)
-            parsed = original_line[index:].removesuffix(")")
+            parsed = get_parsed_line(original_line, macro_start)
 
-            params = parsed.split(", ")
-            assert len(params) == 6
-
-            return SceneTableEntry(*params)
+            if is_oot_features():
+                params = parsed.split(", ")
+                assert len(params) == 6
+                return SceneTableEntry(*params, False)
+            else:
+                split = parsed.split(", ")
+                params = split[:5]
+                params.append(", ".join(split[5:]))
+                assert len(params) == 6
+                return SceneTableEntry(params[0], params[2], params[1], params[3], params[4], params[5], False)
         else:
             raise PluginError("ERROR: This line is not a scene table entry! " + repr(original_line))
 
     @staticmethod
     def from_scene(scene_name: str, draw_config: str, title_card_name: str):
+        # TODO: implement restrictions and persistent cycle flags
+
+        title_card_none = "none" if is_oot_features() else "0"
         return SceneTableEntry(
             scene_name if scene_name.endswith("_scene") else f"{scene_name}_scene",
-            title_card_name if title_card_name.strip() else "none",
+            title_card_name if title_card_name.strip() else title_card_none,
             get_scene_enum_from_name(scene_name),
             draw_config,
-            "0",
-            "0",
+            "0" if is_oot_features() else "RESTRICTIONS_NONE",
+            "0" if is_oot_features() else "PERSISTENT_CYCLE_FLAGS_NONE",
+            False,
         )
 
     def to_c(self, index: int):
         """Returns the entry as C code"""
-        return (
-            f"/* 0x{index:02X} */ "
-            f"DEFINE_SCENE({self.spec_name}, {self.title_card_name}, {self.enum_value}, "
-            f"{self.draw_config}, {self.unk1}, {self.unk2})"
-        )
+
+        if self.is_unset:
+            return f"/* 0x{index:02X} */ DEFINE_SCENE_UNSET({self.enum_value})"
+
+        if is_oot_features():
+            return (
+                f"/* 0x{index:02X} */ "
+                f"DEFINE_SCENE({self.spec_name}, {self.title_card_name}, {self.enum_value}, "
+                f"{self.draw_config}, {self.unk1}, {self.unk2})"
+            )
+        else:
+            return (
+                f"/* 0x{index:02X} */ "
+                f"DEFINE_SCENE({self.spec_name}, {self.enum_value}, {self.title_card_name}, "
+                f"{self.draw_config}, {self.unk1}, {self.unk2})"
+            )
 
 
 @dataclass
@@ -82,9 +127,14 @@ class SceneTableSection:
 
     def to_c(self, index: int):
         directive = f"{self.directive}\n" if self.directive else ""
-        terminator = "\n#endif" if self.directive and self.directive.startswith("#if") else ""
+        terminator = "\n#endif" if self.directive is not None and self.directive.startswith("#if") else ""
         entry_string = "\n".join(entry.to_c(index + i) for i, entry in enumerate(self.entries))
-        return f"{directive}{entry_string}{terminator}\n\n"
+        section_c = f"{directive}{entry_string}{terminator}\n"
+
+        if game_data.z64.is_oot():
+            section_c += "\n"
+
+        return section_c
 
 
 @dataclass
@@ -125,6 +175,12 @@ class SceneTable:
         sections: list[SceneTableSection] = []
         current_section: Optional[SceneTableSection] = None
 
+        def get_cur_section(cur_section) -> SceneTableSection:
+            if not cur_section:
+                return SceneTableSection(None)
+
+            return cur_section
+
         for line in lines:
             if line.startswith("#if"):
                 if current_section:  # handles non-directive section preceding directive section
@@ -137,10 +193,12 @@ class SceneTable:
                 if current_section:  # handles non-directive section preceding directive section
                     sections.append(current_section)
                 current_section = SceneTableSection(line)
-            else:
-                if not current_section:
-                    current_section = SceneTableSection(None)
+            elif "DEFINE_SCENE_UNSET" not in line:
+                current_section = get_cur_section(current_section)
                 current_section.entries.append(SceneTableEntry.from_line(line))
+            else:
+                current_section = get_cur_section(current_section)
+                current_section.entries.append(SceneTableEntry.from_unset(line))
 
         if current_section:
             sections.append(current_section)  # add last section if non-directive
@@ -255,8 +313,11 @@ class SceneTableUtility:
             os.path.join(bpy.path.abspath(bpy.context.scene.ootDecompPath), "include/tables/scene_table.h")
         )
 
+        if game_data.z64.is_oot():
+            scene_name = f"{scene_name}_scene"
+
         spec_dict = {entry.spec_name: entry for entry in scene_table.get_entries_flattened()}
-        entry = spec_dict.get(f"{scene_name}_scene")
+        entry = spec_dict.get(scene_name)
         if entry is not None:
             return entry.draw_config
 

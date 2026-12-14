@@ -1,11 +1,9 @@
-import bpy
-
 from bpy.types import PropertyGroup, Object, Bone, UILayout
 from bpy.props import EnumProperty, PointerProperty, StringProperty, FloatProperty, BoolProperty, IntProperty
 from bpy.utils import register_class, unregister_class
 from ...f3d.f3d_material import ootEnumDrawLayers
 from ...utility import prop_split
-from .constants import ootEnumSkeletonImportMode
+from ...game_data import game_data
 
 
 ootEnumBoneType = [
@@ -60,7 +58,7 @@ class OOTSkeletonExportSettings(PropertyGroup):
         name="Use Custom Filename", description="Override filename instead of basing it off of the Blender name"
     )
     filename: StringProperty(name="Filename")
-    mode: EnumProperty(name="Mode", items=ootEnumSkeletonImportMode)
+    mode: EnumProperty(name="Mode", items=lambda self, context: game_data.z64.get_enum("skeleton_mode"))
     folder: StringProperty(name="Skeleton Folder", default="object_geldb")
     customPath: StringProperty(name="Custom Skeleton Path", subtype="FILE_PATH")
     isCustom: BoolProperty(
@@ -107,13 +105,22 @@ class OOTSkeletonExportSettings(PropertyGroup):
                 if self.flipbookUses2DArray:
                     box = layout.box().column()
                     prop_split(box, self, "flipbookArrayIndex2D", "Flipbook Index")
-            elif self.mode == "Adult Link" or self.mode == "Child Link":
-                layout.label(text="Requires enabling NON_MATCHING in Makefile.", icon="ERROR")
-                layout.label(text="Preserve all bone deform toggles if modifying an imported skeleton.", icon="ERROR")
+            elif game_data.z64.is_oot():
+                if self.mode == "Adult Link" or self.mode == "Child Link":
+                    layout.label(text="Requires enabling NON_MATCHING in Makefile.", icon="ERROR")
+                    layout.label(
+                        text="Preserve all bone deform toggles if modifying an imported skeleton.", icon="ERROR"
+                    )
+            elif game_data.z64.is_mm():
+                if self.mode.endswith(" Link"):
+                    layout.box().column().label(
+                        text="Exporting Link skeletons for MM is currently not well supported.",
+                        icon="ERROR",
+                    )
 
 
 class OOTSkeletonImportSettings(PropertyGroup):
-    mode: EnumProperty(name="Mode", items=ootEnumSkeletonImportMode)
+    mode: EnumProperty(name="Mode", items=lambda self, context: game_data.z64.get_enum("skeleton_mode"))
     applyRestPose: BoolProperty(name="Apply Friendly Rest Pose (If Available)", default=True)
     name: StringProperty(name="Skeleton Name", default="gGerudoRedSkel")
     folder: StringProperty(name="Skeleton Folder", default="object_geldb")
@@ -174,6 +181,12 @@ class OOTSkeletonImportSettings(PropertyGroup):
                     )
             else:
                 layout.prop(self, "applyRestPose")
+            if game_data.z64.is_mm():
+                if self.mode == "Human Link":
+                    layout.box().column().label(
+                        text="Human Link can currently not be imported.",
+                        icon="ERROR",
+                    )
 
 
 oot_skeleton_classes = (

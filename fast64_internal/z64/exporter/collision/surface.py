@@ -32,7 +32,7 @@ class SurfaceType:
     echo: int
     canHookshot: bool
     conveyorSpeed: int | str
-    conveyorDirection: int
+    conveyorDirection: int | float
     isWallDamage: bool  # unk27
 
     useMacros: bool
@@ -45,7 +45,7 @@ class SurfaceType:
             if col_props.conveyorSpeed == "Custom":
                 conveyor_speed = col_props.conveyorSpeedCustom
             else:
-                conveyor_speed = col_props.conveyorSpeed + (
+                conveyor_speed = Utility.getPropValue(col_props, "conveyorSpeed", enum_key="conveyor_speed") + (
                     " + /* conveyorKeepMomentum */ 4" if col_props.conveyorKeepMomentum else ""
                 )
         else:
@@ -139,6 +139,9 @@ class SurfaceType:
 
     def getSurfaceType1(self):
         """Returns surface type properties for the second element of the data array"""
+
+        # should only be float when importing
+        assert isinstance(self.conveyorDirection, int)
 
         if self.useMacros:
             return (
