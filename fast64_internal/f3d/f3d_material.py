@@ -986,9 +986,8 @@ class F3DPanel(Panel):
                 text="Render Settings",
                 icon="TRIA_DOWN" if material.menu_lower_render else "TRIA_RIGHT",
             )
-        render_mode = material.rdp_settings.render_mode
         if not useDropdown or material.menu_lower_render:
-            inputGroup.prop(render_mode, "set_rendermode", text="Set Render Mode?")
+            inputGroup.prop(material.rdp_settings, "set_rendermode", text="Set Render Mode?")
 
             renderGroup = inputGroup.column()
             renderGroup.prop(material.rdp_settings, "rendermode_advanced_enabled", text="Show Advanced Settings")
@@ -998,7 +997,16 @@ class F3DPanel(Panel):
                     prop_split(renderGroup, material.rdp_settings, "rendermode_preset_cycle_2", "Render Mode Cycle 2")
                 run_and_draw_errors(renderGroup, rendermode_presets_checks, material)
             else:
-                render_mode.draw_UI_adv_set(renderGroup)
+                prop_split(renderGroup, material.rdp_settings, "aa_en", "Antialiasing")
+                prop_split(renderGroup, material.rdp_settings, "z_cmp", "Z Testing")
+                prop_split(renderGroup, material.rdp_settings, "z_upd", "Z Writing")
+                prop_split(renderGroup, material.rdp_settings, "im_rd", "IM_RD (?)")
+                prop_split(renderGroup, material.rdp_settings, "clr_on_cvg", "Color On Coverage")
+                prop_split(renderGroup, material.rdp_settings, "cvg_dst", "Coverage Destination")
+                prop_split(renderGroup, material.rdp_settings, "zmode", "Z Mode")
+                prop_split(renderGroup, material.rdp_settings, "cvg_x_alpha", "Multiply Coverage And Alpha")
+                prop_split(renderGroup, material.rdp_settings, "alpha_cvg_sel", "Use Coverage For Alpha")
+                prop_split(renderGroup, material.rdp_settings, "force_bl", "Force Blending")
 
                 # cycle dependent - (P * A + M - B) / (A + B)
                 combinerBox = renderGroup.box()
@@ -1006,10 +1014,10 @@ class F3DPanel(Panel):
                 combinerCol = combinerBox.row()
                 rowColor = combinerCol.column()
                 rowAlpha = combinerCol.column()
-                rowColor.prop(render_mode, "blend_p1", text="P")
-                rowColor.prop(render_mode, "blend_m1", text="M")
-                rowAlpha.prop(render_mode, "blend_a1", text="A")
-                rowAlpha.prop(render_mode, "blend_b1", text="B")
+                rowColor.prop(material.rdp_settings, "blend_p1", text="P")
+                rowColor.prop(material.rdp_settings, "blend_m1", text="M")
+                rowAlpha.prop(material.rdp_settings, "blend_a1", text="A")
+                rowAlpha.prop(material.rdp_settings, "blend_b1", text="B")
 
                 if is_two_cycle:
                     combinerBox2 = renderGroup.box()
@@ -1017,10 +1025,10 @@ class F3DPanel(Panel):
                     combinerCol2 = combinerBox2.row()
                     rowColor2 = combinerCol2.column()
                     rowAlpha2 = combinerCol2.column()
-                    rowColor2.prop(render_mode, "blend_p2", text="P")
-                    rowColor2.prop(render_mode, "blend_m2", text="M")
-                    rowAlpha2.prop(render_mode, "blend_a2", text="A")
-                    rowAlpha2.prop(render_mode, "blend_b2", text="B")
+                    rowColor2.prop(material.rdp_settings, "blend_p2", text="P")
+                    rowColor2.prop(material.rdp_settings, "blend_m2", text="M")
+                    rowAlpha2.prop(material.rdp_settings, "blend_a2", text="A")
+                    rowAlpha2.prop(material.rdp_settings, "blend_b2", text="B")
 
             if is_two_cycle:
                 if (

@@ -490,11 +490,16 @@ def convertArmatureToGeolayout(armatureObj, obj, convertTransformMatrix, camera,
         geolayoutGraph = GeolayoutGraph(name + "_geo")
         if armatureObj.use_render_area:
             rootNode = TransformNode(StartRenderAreaNode(armatureObj.culling_radius))
-            geolayoutGraph.startGeolayout.nodes.append(rootNode)
+        else:
+            rootNode = TransformNode(StartNode())
+        geolayoutGraph.startGeolayout.nodes.append(rootNode)
         meshGeolayout = geolayoutGraph.startGeolayout
 
-    for i, startBoneName in enumerate(startBoneNames):
-        materialOverrides = processBone(
+    for i in range(len(startBoneNames)):
+        startBoneName = startBoneNames[i]
+        if i > 0:
+            meshGeolayout.nodes.append(TransformNode(StartNode()))
+        processBone(
             fModel,
             startBoneName,
             obj,
@@ -526,6 +531,8 @@ def convertArmatureToGeolayout(armatureObj, obj, convertTransformMatrix, camera,
     if inline:
         bleed_gfx = GeoLayoutBleed()
         bleed_gfx.bleed_geo_layout_graph(fModel, geolayoutGraph)
+    # if DLFormat == DLFormat.GameSpecific:
+    # 	geolayoutGraph.convertToDynamic()
     return geolayoutGraph, fModel
 
 
@@ -1594,7 +1601,7 @@ def processBone(
     lastRotateName,
     last_scale_name,
     lastDeformName,
-    parentTransformNode: Union[int, TransformNode],
+    parentTransformNode,
     materialOverrides,
     namePrefix,
     geolayout,
@@ -1610,7 +1617,7 @@ def processBone(
     materialOverrides = copy.copy(materialOverrides)
 
     if bone.geo_cmd == "Ignore":
-        return materialOverrides
+        return
 
     # Get translate
     if lastTranslateName is not None:
@@ -1642,14 +1649,7 @@ def processBone(
     zeroRotation = isZeroRotation(rotate)
     zero_scale = isZeroScaleChange(scale)
 
-    # true when this is the start of the geo layout
-    # if there is no parent, then instead set the node to be the root of our geo layout
-    if type(parentTransformNode) == int:
-        if len(geolayout.nodes) > parentTransformNode:
-            parentTransformNode = geolayout.nodes[parentTransformNode]
-        else:
-            parentTransformNode = None
-
+    # hasDL = bone.use_deform
     hasDL = True
     if bone.geo_cmd == "DisplayListWithOffset":
         if not zeroRotation:
@@ -1664,6 +1664,7 @@ def processBone(
         else:
             node = DisplayListWithOffsetNode(int(bone.draw_layer), hasDL, translate)
             lastTranslateName = boneName
+
         final_transform = transformMatrix @ translation
 
     elif bone.geo_cmd == "Function":
@@ -1790,12 +1791,8 @@ def processBone(
             # bone.use_deform = False
             if usedDrawLayers is not None:
                 lastDeformName = boneName
-
-            if parentTransformNode:
-                parentTransformNode.children.append(transformNode)
-                transformNode.parent = parentTransformNode
-            else:
-                geolayout.nodes.append(transformNode)
+            parentTransformNode.children.append(transformNode)
+            transformNode.parent = parentTransformNode
         else:
             lastDeformName = boneName
             if not bone.use_deform:
@@ -1823,11 +1820,8 @@ def processBone(
                     node.DLmicrocode = fMesh.draw
                     node.fMesh = fMesh  # Used for material override switches
 
-                    if parentTransformNode:
-                        parentTransformNode.children.append(transformNode)
-                        transformNode.parent = parentTransformNode
-                    else:
-                        geolayout.nodes.append(transformNode)
+                    parentTransformNode.children.append(transformNode)
+                    transformNode.parent = parentTransformNode
 
             if (
                 lastDeformName is not None
@@ -1847,13 +1841,10 @@ def processBone(
             for additionalTransformNode in additionalNodes:
                 transformNode.children.append(additionalTransformNode)
                 additionalTransformNode.parent = transformNode
-
+            # print(boneName)
     else:
-        if parentTransformNode:
-            parentTransformNode.children.append(transformNode)
-            transformNode.parent = parentTransformNode
-        else:
-            geolayout.nodes.append(transformNode)
+        parentTransformNode.children.append(transformNode)
+        transformNode.parent = parentTransformNode
 
     new_node: TransformNode
     for new_node in additionalNodes + [transformNode]:
@@ -1866,6 +1857,7 @@ def processBone(
             new_node.revert_after_mat = bone_props.revert_after_mat
 
     if not isinstance(transformNode.node, SwitchNode):
+        # print(boneGroup.name if boneGroup is not None else "Offset")
         if len(bone.children) > 0:
             # Handle child nodes
             # nonDeformTransformData should be modified to be sent to children,
@@ -1873,7 +1865,7 @@ def processBone(
             # This is so it can be used for siblings.
             childrenNames = sorted([bone.name for bone in bone.children])
             for name in childrenNames:
-                materialOverrides = processBone(
+                processBone(
                     fModel,
                     name,
                     obj,
@@ -1891,14 +1883,25 @@ def processBone(
                     infoDict,
                     convertTextureData,
                 )
+                # transformNode.children.append(childNode)
+                # childNode.parent = transformNode
 
     else:
+        # print(boneGroup.name if boneGroup is not None else "Offset")
         if len(bone.children) > 0:
-            nextStartNode = transformNode
+            # optionGeolayout = \
+            # 	geolayoutGraph.addGeolayout(
+            # 		transformNode, boneName + '_opt0')
+            # geolayoutGraph.addJumpNode(transformNode, geolayout,
+            # 	optionGeolayout)
+            # optionGeolayout.nodes.append(TransformNode(StartNode()))
+            nextStartNode = TransformNode(StartNode())
+            transformNode.children.append(nextStartNode)
+            nextStartNode.parent = transformNode
 
             childrenNames = sorted([bone.name for bone in bone.children])
             for name in childrenNames:
-                materialOverrides = processBone(
+                processBone(
                     fModel,
                     name,
                     obj,
@@ -1916,11 +1919,14 @@ def processBone(
                     infoDict,
                     convertTextureData,
                 )
+                # transformNode.children.append(childNode)
+                # childNode.parent = transformNode
         else:
             raise PluginError('Switch bone "' + bone.name + '" must have child bones with geometry attached.')
 
         bone = armatureObj.data.bones[boneName]
-        for switchIndex, switchOption in enumerate(bone.switch_options):
+        for switchIndex in range(len(bone.switch_options)):
+            switchOption = bone.switch_options[switchIndex]
             if switchOption.switchType == "Mesh":
                 optionArmature = switchOption.optionArmature
                 if optionArmature is None:
@@ -1944,6 +1950,8 @@ def processBone(
                     geolayoutGraph.addJumpNode(transformNode, geolayout, optionGeolayout)
                     continue
 
+                # optionNode = addParentNode(switchTransformNode, StartNode())
+
                 optionBoneName = getSwitchOptionBone(optionArmature)
                 optionBone = optionArmature.data.bones[optionBoneName]
 
@@ -1953,9 +1961,9 @@ def processBone(
 
                 if not zeroRotation or not zeroTranslation:
                     startNode = TransformNode(TranslateRotateNode(1, 0, False, translate, rotate))
-                    optionGeolayout.nodes.append(startNode)
                 else:
-                    startNode = switchIndex
+                    startNode = TransformNode(StartNode())
+                optionGeolayout.nodes.append(startNode)
 
                 childrenNames = sorted([bone.name for bone in optionBone.children])
                 for name in childrenNames:
@@ -1984,7 +1992,7 @@ def processBone(
                         )
                     optionObj = optionObjs[0]
                     optionInfoDict = getInfoDict(optionObj)
-                    materialOverrides = processBone(
+                    processBone(
                         fModel,
                         name,
                         optionObj,
@@ -2026,8 +2034,6 @@ def processBone(
                 )
                 overrideNode.parent = transformNode
                 transformNode.children.append(overrideNode)
-
-    return materialOverrides
 
 
 def processSwitchBoneMatOverrides(materialOverrides, switchBone):
@@ -2147,8 +2153,10 @@ def checkIfFirstNonASMNode(childNode):
 # they precede them
 def addSkinnedMeshNode(armatureObj, boneName, skinnedMesh, transformNode, parentNode, drawLayer):
     # Add node to its immediate parent
+    # print(str(type(parentNode.node)) + str(type(transformNode.node)))
 
     transformNode.skinned = True
+    # print("Skinned mesh exists.")
 
     # Get skinned node
     bone = armatureObj.data.bones[boneName]
@@ -2173,7 +2181,7 @@ def addSkinnedMeshNode(armatureObj, boneName, skinnedMesh, transformNode, parent
     acrossSwitchNode = False
     while highestChildNode.parent is not None and not (
         highestChildNode.parent.node.hasDL or highestChildNode.parent.skinnedWithoutDL
-    ):
+    ):  # empty 0x13 command?
         isFirstChild &= checkIfFirstNonASMNode(highestChildNode)
         hasNonDeform0x13Command |= isinstance(highestChildNode.parent.node, DisplayListWithOffsetNode)
 
@@ -2183,9 +2191,12 @@ def addSkinnedMeshNode(armatureObj, boneName, skinnedMesh, transformNode, parent
         highestChildCopyParent = TransformNode(copy.copy(highestChildNode.node))
         highestChildCopyParent.children = [highestChildCopy]
         highestChildCopy.parent = highestChildCopyParent
+        # print(str(highestChildCopy.node) + " " + str(isFirstChild))
         highestChildCopy = highestChildCopyParent
+    # isFirstChild &= checkIfFirstNonASMNode(highestChildNode)
     if highestChildNode.parent is None:
         raise PluginError('Issue with "' + boneName + '": Deform parent bone not found for skinning.')
+        # raise PluginError("There shouldn't be a skinned mesh section if there is no deform parent. This error may have ocurred if a switch option node is trying to skin to a parent but no deform parent exists.")
 
     # Otherwise, remove the transformNode from the parent and
     # duplicate the node heirarchy up to the last deform parent.
@@ -2193,6 +2204,7 @@ def addSkinnedMeshNode(armatureObj, boneName, skinnedMesh, transformNode, parent
     # then add the duplicated node hierarchy afterward.
     if highestChildNode != transformNode:
         if not isFirstChild:
+            # print("Hierarchy but not first child.")
             if hasNonDeform0x13Command:
                 raise PluginError(
                     "Error with "
@@ -2218,7 +2230,7 @@ def addSkinnedMeshNode(armatureObj, boneName, skinnedMesh, transformNode, parent
             ):
                 precedingFunctionCmds.insert(0, copy.deepcopy(highestChildNode.parent.children[highestChildIndex - 1]))
                 highestChildIndex -= 1
-
+            # _____________
             # add skinned mesh node
             highestChildCopy.parent = highestChildNode.parent
             highestChildCopy.parent.children.append(skinnedTransformNode)
@@ -2233,39 +2245,19 @@ def addSkinnedMeshNode(armatureObj, boneName, skinnedMesh, transformNode, parent
 
             transformNode = transformNodeCopy
         else:
+            # print("Hierarchy with first child.")
             nodeIndex = highestChildNode.parent.children.index(highestChildNode)
             while nodeIndex > 0 and type(highestChildNode.parent.children[nodeIndex - 1].node) is FunctionNode:
                 nodeIndex -= 1
             highestChildNode.parent.children.insert(nodeIndex, skinnedTransformNode)
             skinnedTransformNode.parent = highestChildNode.parent
     else:
-        # if the skinned mesh is the first child, you can append that DL to that parent
-        # instead of requiring a new node, because there will be nothing in between them
-        # to interrupt the skinning
-        add_skinned_mesh_to_parent_fMesh(skinnedTransformNode, highestChildNode.parent)
+        # print("Immediate child.")
+        nodeIndex = parentNode.children.index(transformNode)
+        parentNode.children.insert(nodeIndex, skinnedTransformNode)
+        skinnedTransformNode.parent = parentNode
 
     return transformNode
-
-
-def add_skinned_mesh_to_parent_fMesh(skinned_transform_node, parent_node):
-    parent_fMesh = parent_node.node.fMesh
-    skinned_fMesh = skinned_transform_node.node.fMesh
-    if not parent_fMesh:
-        parent_node.node.fMesh = skinned_transform_node.node.fMesh
-    else:
-        while SPEndDisplayList() in parent_fMesh.draw.commands:
-            parent_fMesh.draw.commands.remove(SPEndDisplayList())
-        # remove repeat material calls
-        first_mat_call = 0
-        first_mat_index = None
-        for index, command in enumerate(skinned_fMesh.draw.commands):
-            if isinstance(command, SPDisplayList) and command.displayList.tag == GfxListTag.Material:
-                first_mat_call = command
-                first_mat_index = index
-                break
-        if first_mat_call.displayList == parent_fMesh.currentFMaterial.material:
-            skinned_fMesh.draw.commands.pop(first_mat_index)
-        parent_fMesh.draw.commands.extend(skinned_fMesh.draw.commands)
 
 
 def getAncestorGroups(parentGroup, vertexGroup, armatureObj, obj):
@@ -2782,7 +2774,7 @@ def saveSkinnedMeshByMaterial(
         material = obj.material_slots[material_index].material
         checkForF3dMaterialInFaces(obj, material)
         f3dMat = material.f3d_mat if material.mat_ver > 3 else material
-        if f3dMat.rdp_settings.render_mode.set_rendermode:
+        if f3dMat.rdp_settings.set_rendermode:
             drawLayerKey = drawLayer
         else:
             drawLayerKey = None

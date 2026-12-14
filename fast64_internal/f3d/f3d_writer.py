@@ -1345,7 +1345,7 @@ def saveOrGetF3DMaterial(material, fModel, _obj, drawLayer, convertTextureData):
     areaKey = fModel.global_data.getCurrentAreaKey(f3dMat)
     areaIndex = fModel.global_data.current_area_index
 
-    if f3dMat.rdp_settings.render_mode.set_rendermode:
+    if f3dMat.rdp_settings.set_rendermode:
         materialKey = (material, drawLayer, areaKey)
     else:
         materialKey = (material, None, areaKey)
@@ -1358,11 +1358,7 @@ def saveOrGetF3DMaterial(material, fModel, _obj, drawLayer, convertTextureData):
         fModel.name
         + "_"
         + toAlnum(material.name)
-        + (
-            ("_layer" + str(drawLayer))
-            if f3dMat.rdp_settings.render_mode.set_rendermode and drawLayer is not None
-            else ""
-        )
+        + (("_layer" + str(drawLayer)) if f3dMat.rdp_settings.set_rendermode and drawLayer is not None else "")
         + (("_area" + str(areaIndex)) if f3dMat.set_fog and f3dMat.use_global_fog and areaKey is not None else "")
     )
 
@@ -1582,7 +1578,7 @@ def saveOrGetF3DMaterial(material, fModel, _obj, drawLayer, convertTextureData):
     texDimensions = multitexManager.getTexDimensions()
     materialKey = (
         material,
-        (drawLayer if f3dMat.rdp_settings.render_mode.set_rendermode else None),
+        (drawLayer if f3dMat.rdp_settings.set_rendermode else None),
         fModel.global_data.getCurrentAreaKey(f3dMat),
     )
     fModel.materials[materialKey] = (fMaterial, texDimensions)
@@ -1786,13 +1782,19 @@ def getRenderModeFlagList(settings, fMaterial):
     blender = None
     # cycle independent
 
-    if not render_mode.rendermode_advanced_enabled:
+    if not settings.rendermode_advanced_enabled:
         fMaterial.renderModeUseDrawLayer = [
-            render_mode.rendermode_preset_cycle_1 == "Use Draw Layer",
-            render_mode.rendermode_preset_cycle_2 == "Use Draw Layer",
+            settings.rendermode_preset_cycle_1 == "Use Draw Layer",
+            settings.rendermode_preset_cycle_2 == "Use Draw Layer",
         ]
 
-        flagList = render_mode.get_render_mode(settings)
+        if settings.g_mdsft_cycletype == "G_CYC_2CYCLE":
+            flagList = [settings.rendermode_preset_cycle_1, settings.rendermode_preset_cycle_2]
+        else:
+            cycle2 = settings.rendermode_preset_cycle_1 + "2"
+            if cycle2 not in [value[0] for value in enumRenderModesCycle2]:
+                cycle2 = "G_RM_NOOP"
+            flagList = [settings.rendermode_preset_cycle_1, cycle2]
     else:
         cycle1 = (settings.blend_p1, settings.blend_a1, settings.blend_m1, settings.blend_b1)
         if settings.g_mdsft_cycletype == "G_CYC_2CYCLE":
@@ -1802,25 +1804,25 @@ def getRenderModeFlagList(settings, fMaterial):
         else:
             blender = RendermodeBlender(cycle1, cycle1)
 
-        if render_mode.aa_en:
+        if settings.aa_en:
             flagList.append("AA_EN")
-        if render_mode.z_cmp:
+        if settings.z_cmp:
             flagList.append("Z_CMP")
-        if render_mode.z_upd:
+        if settings.z_upd:
             flagList.append("Z_UPD")
-        if render_mode.im_rd:
+        if settings.im_rd:
             flagList.append("IM_RD")
-        if render_mode.clr_on_cvg:
+        if settings.clr_on_cvg:
             flagList.append("CLR_ON_CVG")
 
-        flagList.append(render_mode.cvg_dst)
-        flagList.append(render_mode.zmode)
+        flagList.append(settings.cvg_dst)
+        flagList.append(settings.zmode)
 
-        if render_mode.cvg_x_alpha:
+        if settings.cvg_x_alpha:
             flagList.append("CVG_X_ALPHA")
-        if render_mode.alpha_cvg_sel:
+        if settings.alpha_cvg_sel:
             flagList.append("ALPHA_CVG_SEL")
-        if render_mode.force_bl:
+        if settings.force_bl:
             flagList.append("FORCE_BL")
 
     return tuple(flagList), blender

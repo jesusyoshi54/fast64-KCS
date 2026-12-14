@@ -543,19 +543,11 @@ def register():
 
 # called on add-on disabling
 def unregister():
-    utility_anim_unregister()
-    op_largetexture_unregister()
-    flipbook_unregister()
-    f3d_writer_unregister()
-    f3d_parser_unregister()
-    sm64_unregister(True)
-    oot_unregister(True)
-
-    sm64_import_unregister()
-    mat_unregister()
-    bsdf_conv_unregister()
-    bsdf_conv_panel_unregsiter()
-    render_engine_unregister()
+    bpy.app.handlers.load_post.remove(after_load)
+    del bpy.types.Action.fast64
+    del bpy.types.Object.fast64
+    del bpy.types.Bone.fast64
+    del bpy.types.Scene.fast64
 
     del bpy.types.Scene.blenderF3DScale
     del bpy.types.Scene.exportInlineF3D

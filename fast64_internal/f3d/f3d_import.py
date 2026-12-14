@@ -1121,7 +1121,6 @@ class DL(DataParser):
     def f3d_g_vertex_parse(self, args: list[int]):
         return [args[0] + 1, *args[1:]]
 
-
     def gsSPVertexBinEx2(self, macro: Macro):
         length = macro.args[0]
         start = macro.args[1] - length
@@ -1138,7 +1137,6 @@ class DL(DataParser):
         self.VCs.extend([v[6:10] for v in v_data])
         self.LastLoad = length
         return self._continue_parse
-
 
     def gsSPVertexBin(self, macro: Macro):
         start = macro.args[1]
