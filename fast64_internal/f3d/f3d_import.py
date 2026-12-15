@@ -9,7 +9,7 @@ from pathlib import Path
 from mathutils import Vector, Euler, Matrix
 from collections import namedtuple
 from dataclasses import dataclass
-from copy import deepcopy
+from copy import deepcopy, copy
 from re import findall
 from numbers import Number
 from collections.abc import Sequence
@@ -35,6 +35,105 @@ from ..f3d.f3d_enums import (
 from ..utility import hexOrDecInt, gammaInverse, get_enums_from_prop
 from ..utility_importer import *
 from ..bin_png import convert_tex_c, convert_tex_bin
+
+# I'm not sure exactly where to put this for now. It should be at home in the F3d_GBI class I think but it feels somewhat awkward
+# TODO find real home
+Render_Modes = {
+    0x00442078: "G_RM_AA_ZB_OPA_SURF",
+    0x00112078: "G_RM_AA_ZB_OPA_SURF2",
+    0x004049D8: "G_RM_AA_ZB_XLU_SURF",
+    0x001049D8: "G_RM_AA_ZB_XLU_SURF2",
+    0x00442D58: "G_RM_AA_ZB_OPA_DECAL",
+    0x00112D58: "G_RM_AA_ZB_OPA_DECAL2",
+    0x00404DD8: "G_RM_AA_ZB_XLU_DECAL",
+    0x00104DD8: "G_RM_AA_ZB_XLU_DECAL2",
+    0x00442478: "G_RM_AA_ZB_OPA_INTER",
+    0x00112478: "G_RM_AA_ZB_OPA_INTER2",
+    0x004045D8: "G_RM_AA_ZB_XLU_INTER",
+    0x001045D8: "G_RM_AA_ZB_XLU_INTER2",
+    0x00407858: "G_RM_AA_ZB_XLU_LINE",
+    0x00107858: "G_RM_AA_ZB_XLU_LINE2",
+    0x00407F58: "G_RM_AA_ZB_DEC_LINE",
+    0x00107F58: "G_RM_AA_ZB_DEC_LINE2",
+    0x00443078: "G_RM_AA_ZB_TEX_EDGE",
+    0x00113078: "G_RM_AA_ZB_TEX_EDGE2",
+    0x00443478: "G_RM_AA_ZB_TEX_INTER",
+    0x00113478: "G_RM_AA_ZB_TEX_INTER2",
+    0x00442278: "G_RM_AA_ZB_SUB_SURF",
+    0x00112278: "G_RM_AA_ZB_SUB_SURF2",
+    0x0040007B: "G_RM_AA_ZB_PCL_SURF",
+    0x0010007B: "G_RM_AA_ZB_PCL_SURF2",
+    0x00402078: "G_RM_AA_ZB_OPA_TERR",
+    0x00102078: "G_RM_AA_ZB_OPA_TERR2",
+    0x00403078: "G_RM_AA_ZB_TEX_TERR",
+    0x00103078: "G_RM_AA_ZB_TEX_TERR2",
+    0x00402278: "G_RM_AA_ZB_SUB_TERR",
+    0x00102278: "G_RM_AA_ZB_SUB_TERR2",
+    0x00442038: "G_RM_RA_ZB_OPA_SURF",
+    0x00112038: "G_RM_RA_ZB_OPA_SURF2",
+    0x00442D18: "G_RM_RA_ZB_OPA_DECAL",
+    0x00112D18: "G_RM_RA_ZB_OPA_DECAL2",
+    0x00442438: "G_RM_RA_ZB_OPA_INTER",
+    0x00112438: "G_RM_RA_ZB_OPA_INTER2",
+    0x00442048: "G_RM_AA_OPA_SURF",
+    0x00112048: "G_RM_AA_OPA_SURF2",
+    0x004041C8: "G_RM_AA_XLU_SURF",
+    0x001041C8: "G_RM_AA_XLU_SURF2",
+    0x00407048: "G_RM_AA_XLU_LINE",
+    0x00107048: "G_RM_AA_XLU_LINE2",
+    0x00407248: "G_RM_AA_DEC_LINE",
+    0x00107248: "G_RM_AA_DEC_LINE2",
+    0x00443048: "G_RM_AA_TEX_EDGE",
+    0x00113048: "G_RM_AA_TEX_EDGE2",
+    0x00442248: "G_RM_AA_SUB_SURF",
+    0x00112248: "G_RM_AA_SUB_SURF2",
+    0x0040004B: "G_RM_AA_PCL_SURF",
+    0x0010004B: "G_RM_AA_PCL_SURF2",
+    0x00402048: "G_RM_AA_OPA_TERR",
+    0x00102048: "G_RM_AA_OPA_TERR2",
+    0x00403048: "G_RM_AA_TEX_TERR",
+    0x00103048: "G_RM_AA_TEX_TERR2",
+    0x00402248: "G_RM_AA_SUB_TERR",
+    0x00102248: "G_RM_AA_SUB_TERR2",
+    0x00442008: "G_RM_RA_OPA_SURF",
+    0x00112008: "G_RM_RA_OPA_SURF2",
+    0x00442230: "G_RM_ZB_OPA_SURF",
+    0x00112230: "G_RM_ZB_OPA_SURF2",
+    0x00404A50: "G_RM_ZB_XLU_SURF",
+    0x00104A50: "G_RM_ZB_XLU_SURF2",
+    0x00442E10: "G_RM_ZB_OPA_DECAL",
+    0x00112E10: "G_RM_ZB_OPA_DECAL2",
+    0x00404E50: "G_RM_ZB_XLU_DECAL",
+    0x00104E50: "G_RM_ZB_XLU_DECAL2",
+    0x00404B50: "G_RM_ZB_CLD_SURF",
+    0x00104B50: "G_RM_ZB_CLD_SURF2",
+    0x00404F50: "G_RM_ZB_OVL_SURF",
+    0x00104F50: "G_RM_ZB_OVL_SURF2",
+    0x0C080233: "G_RM_ZB_PCL_SURF",
+    0x03020233: "G_RM_ZB_PCL_SURF2",
+    0x0C084000: "G_RM_OPA_SURF",
+    0x03024000: "G_RM_OPA_SURF2",
+    0x00404240: "G_RM_XLU_SURF",
+    0x00104240: "G_RM_XLU_SURF2",
+    0x00404340: "G_RM_CLD_SURF",
+    0x00104340: "G_RM_CLD_SURF2",
+    0x0C087008: "G_RM_TEX_EDGE",
+    0x03027008: "G_RM_TEX_EDGE2",
+    0x0C084203: "G_RM_PCL_SURF",
+    0x03024203: "G_RM_PCL_SURF2",
+    0x04484340: "G_RM_ADD",
+    0x01124340: "G_RM_ADD2",
+    0x00000000: "G_RM_NOOP2",
+    0x0C844040: "G_RM_VISCVG",
+    0x03214040: "G_RM_VISCVG2",
+    0x03020000: "G_RM_OPA_CI2",
+    0x004049F8: "G_RM_CUSTOM_AA_ZB_XLU_SURF",
+    0x001049F8: "G_RM_CUSTOM_AA_ZB_XLU_SURF2",
+    0x00000000: "G_RM_NOOP",
+    0x0C080000: "G_RM_PASS",  # anything at the tail end is fine
+    0xC8000000: "G_RM_FOG_SHADE_A",  # anything at the tail end is fine
+    0xC4000000: "G_RM_FOG_PRIM_A",  # anything at the tail end is fine
+}
 
 # ------------------------------------------------------------------------
 #    Classes
@@ -88,19 +187,20 @@ class TexBase:
     def check_tex_hack(self):
         # check for hacky 4b loading
         if "RGBA" in self.fmt and "4b" in self.siz:
-            self.siz = "16b"
+            self.siz = "G_IM_SIZ_16b"
 
     # sometimes int args are used so convert them all to str DEFs
     def standardize_fields(self):
-        self.check_tex_hack()
         if self.fmt.isnumeric():
             fmt_types = {0: "RGBA", 2: "CI", 3: "IA", 4: "I"}
             self.fmt = f"G_IM_FMT_{fmt_types.get(int(self.fmt))}"
         if self.siz.isnumeric():
             siz_types = {0: "4b", 1: "8b", 2: "16b", 3: "32b"}
             self.siz = f"G_IM_SIZ_{siz_types.get(int(self.siz))}"
+        self.check_tex_hack()
 
     def eval_texture_format(self):
+        self.standardize_fields()
         self.check_tex_hack()
         return f"{self.fmt.replace('G_IM_FMT_','')}{self.siz.replace('G_IM_SIZ_','').replace('b','')}"
 
@@ -158,6 +258,9 @@ class Tile(TexBase):
         self.Tflags = None
         self.tmem = -1  # because 0 is the start
 
+    def __str__(self):
+        return f"Tile(fmt={repr(self.fmt)}, siz={repr(self.siz)}, tmem={repr(self.tmem)})"
+
 
 @dataclass(init=True, eq=True, unsafe_hash=True)
 class Texture(TexBase):
@@ -174,16 +277,6 @@ class Texture(TexBase):
     dxt: int = 0
     texels: int = 0
     num_bytes: int = 0  # to be filled in after self.determine_size
-
-    # TODO migrate to kcs
-    @property
-    def kcs_tex_bank(self):
-        return str(self.tex_img[0])
-
-    # TODO migrate to kcs
-    @property
-    def kcs_tex_index(self):
-        return str(self.tex_img[1])
 
     def determine_size(self):
         """Calculate image size using load block values and texture format
@@ -363,9 +456,6 @@ class Mat:
     def load_texture(self, force_new_tex: bool, textures: dict, path: Path, tex: Texture):
         if not tex:
             return None
-        # TODO make kirby specific implementation
-        return self.load_texture_png_KCS(path, tex)
-
         tex_img = textures.get(tex.tex_img)
         if tex_img and "#include" in tex_img[0]:
             return self.load_texture_png(force_new_tex, textures, path, tex)
@@ -432,19 +522,6 @@ class Mat:
     def load_texture_png(self, force_new_tex: bool, textures: dict, path: Path, tex: Texture):
         print("load tex png")
         return None
-
-    def load_texture_png_KCS(self, path: Path, tex: Texture):
-        img_path = (
-            path / f"bank_{tex.kcs_tex_bank}" / tex.kcs_tex_index / f"image.{tex.eval_texture_format().lower()}.png"
-        )
-        img_name = f"kcs_png_{tex.kcs_tex_bank}_{tex.kcs_tex_index}"
-        image = bpy.data.images.get(str(img_name))
-        if not image and img_path.exists():
-            image = bpy.data.images.load(filepath=str(img_path))
-            image.name = str(img_name)
-            return image
-        else:
-            return image
 
     def apply_PBSDF_Mat(self, mat: bpy.types.Material, tex_path: Path, tex: Texture):
         nt = mat.node_tree
@@ -583,16 +660,15 @@ class Mat:
         tex_prop.S.mask = tile.SMask
         tex_prop.T.mask = tile.TMask
 
-    # TODO: rework with new render mode stuffs
+    # TODO: make work with individual render mode bits
     def set_rendermode(self, f3d: F3DMaterialProperty):
         rdp = f3d.rdp_settings
         if hasattr(self, "RenderMode"):
             rdp.set_rendermode = True
             # if the enum isn't there, then just print an error for now
             try:
-                rdp.rendermode_preset_cycle_1 = self.RenderMode[0]
-                rdp.rendermode_preset_cycle_2 = self.RenderMode[1]
-                print(f"set render modes with render mode {self.RenderMode} for {f3d.id_data.name}")
+                rdp.rendermode_preset_cycle_1 = self.RenderMode[0].replace("RA", "AA")
+                rdp.rendermode_preset_cycle_2 = self.RenderMode[1].replace("RA", "AA")
             except:
                 rdp.set_rendermode = False
                 print(f"could not set render modes with render mode {self.RenderMode}")
@@ -647,16 +723,19 @@ class Mat:
         GBIflags = {
             "G_TX_NOMIRROR": None,
             "G_TX_WRAP": None,
-            "G_TX_MIRROR": ("mirror"),
-            "G_TX_CLAMP": ("clamp"),
+            "G_TX_MIRROR": "mirror",
+            "G_TX_CLAMP": "clamp",
             "0": None,
-            "1": ("mirror"),
-            "2": ("clamp"),
-            "3": ("clamp", "mirror"),
+            "1": "mirror",
+            "2": "clamp",
+            # "3": "clamp & mirror", deal with manually
         }
         x = []
         fsplit = flags.split("|")
         for f in fsplit:
+            if f == "3":
+                x.extend(["clamp", "mirror"])
+                continue
             z = GBIflags.get(f.strip(), 0)
             if z:
                 x.append(z)
@@ -809,7 +888,7 @@ class DL(DataParser):
                 f3d_gbi.G_POPMTX: ("gsSPPopMatrix", PackedFormat(">3BL")),  # pad123 num_mtx
                 f3d_gbi.G_GEOMETRYMODE: (
                     "gsSPGeometryMode",
-                    PackedFormat(">7B", bit_packing=(24, 32), post_unpack=self.parse_geo_flags),
+                    PackedFormat(">7B", bit_packing=(24, 32), post_unpack=self.parse_geo_flags_ex2),
                 ),  # clear set
                 f3d_gbi.G_MTX: ("gsSPMatrix", PackedFormat(">3BL", (3,))),  # pad pad type seg_ptr
                 f3d_gbi.G_MOVEWORD: (
@@ -820,6 +899,15 @@ class DL(DataParser):
                     "gsSP1Quadrangle",
                     PackedFormat(">7B", make_str=False, post_unpack=lambda args: [a // 2 for a in args]),
                 ),  # v123 flag v456
+                f3d_gbi.G_SETOTHERMODE_H: (
+                    "gsSPSetOtherMode_HEx2",
+                    PackedFormat(">3BL", make_str=False),
+                ),  # bit_shift num_bits mode_bits
+                f3d_gbi.G_SETOTHERMODE_L: (
+                    "gsSPSetOtherMode_LEx2",
+                    PackedFormat(">3BL", make_str=False),
+                ),  # bit_shift num_bits mode_bits
+                # set other modes
             }
         elif f3d_gbi.F3DEX_GBI:
             self.f3dex2_cmd_gbi_names = dict()
@@ -843,6 +931,15 @@ class DL(DataParser):
                     "gsMoveWd",
                     PackedFormat(">HBL", (2,), make_str=False),
                 ),  # offset dmem_index seg_ptr
+                f3d_gbi.G_SETOTHERMODE_H: (
+                    "gsSPSetOtherMode_H",
+                    PackedFormat(">3BL", make_str=False),
+                ),  # bit_shift num_bits mode_bits
+                f3d_gbi.G_SETOTHERMODE_L: (
+                    "gsSPSetOtherMode_L",
+                    PackedFormat(">3BL", make_str=False),
+                ),  # bit_shift num_bits mode_bits
+                # set other modes, different in ex2 from ex and old
             }
         else:
             self.f3dex_cmd_gbi_names = dict()
@@ -884,6 +981,15 @@ class DL(DataParser):
                         ">7B", make_str=False, reorder=(4, 5, 6, 3), post_unpack=lambda args: [a // 10 for a in args]
                     ),
                 ),  # pad123 flag v123, reorder v123 flag
+                f3d_gbi.G_SETOTHERMODE_H: (
+                    "gsSPSetOtherMode_H",
+                    PackedFormat(">3BL", make_str=False),
+                ),  # bit_shift num_bits mode_bits
+                f3d_gbi.G_SETOTHERMODE_L: (
+                    "gsSPSetOtherMode_L",
+                    PackedFormat(">3BL", make_str=False),
+                ),  # bit_shift num_bits mode_bits
+                # set other modes, different in ex2 from ex and old
             }
         if f3d_gbi.F3DEX_GBI or f3d_gbi.F3DLP_GBI or f3d_gbi.F3DEX_GBI_2:
             self.f3dex_cmd_gbi_names.update(
@@ -924,15 +1030,6 @@ class DL(DataParser):
                 "gsSPTexture",
                 PackedFormat(">7B", reorder=(4, 5, 1, 2, 3), bit_packing=(10, 3, 3, 8, 16, 16)),
             ),  # pad lod_lvl tile en s t, reorder s t lod_lvl tile en
-            f3d_gbi.G_SETOTHERMODE_H: (
-                "gsSPSetOtherMode_H",
-                PackedFormat(">3BL", make_str=False),
-            ),  # bit_shift num_bits mode_bits
-            f3d_gbi.G_SETOTHERMODE_L: (
-                "gsSPSetOtherMode_L",
-                PackedFormat(">3BL", make_str=False),
-            ),  # bit_shift num_bits mode_bits
-            # set other modes
         }
         self.rdp_cmd_gbi_names = {
             f3d_gbi.G_SETCIMG: ("gsDPSetColorImage", PackedFormat(">7B")),  # bpy ignores
@@ -950,7 +1047,7 @@ class DL(DataParser):
                     post_unpack=self.parse_color_combiner,
                 ),
             ),  # clr_a_1 clr_c_1 alpha_a_1 alpha_c_1 clr_a_2 clr_c_2 clr_b_1 clr_d_1 alpha_b_1 alpha_d_1 clr_b_2 alpha_a_2 alpha_c_2 clr_d_2 alpha_b_2 alpha_d_2
-            f3d_gbi.G_SETENVCOLOR: ("gsDPSetEnvColor", PackedFormat(">Bh4B")),  # pad pad rgba
+            f3d_gbi.G_SETENVCOLOR: ("gsDPSetEnvColor", PackedFormat(">Bh4B", reorder=(2, 3, 4, 5))),  # pad pad rgba
             f3d_gbi.G_SETPRIMCOLOR: ("gsDPSetPrimColor", PackedFormat(">7B")),  # pad minLod loc_frac rgba
             f3d_gbi.G_SETBLENDCOLOR: ("gsDPSetBlendColor", PackedFormat(">Bh4B")),  # pad pad rgba
             f3d_gbi.G_SETFOGCOLOR: ("gsDPSetFogColor", PackedFormat(">Bh4B")),  # pad pad rgba
@@ -1109,12 +1206,6 @@ class DL(DataParser):
 
     def gsSPDisplayList(self, macro: Macro):
         NewDL = self.get_new_stream(branched_dl := macro.args[0])
-        # if not NewDL:
-        #     raise Exception(
-        #         "Could not find DL {} in levels/{}/{}leveldata.inc.c".format(
-        #             NewDL, self.scene.fast64.sm64.importer.level_name, self.scene.fast64.sm64.importer.level_prefix
-        #         )
-        #     )
         self.parse_stream_from_start(NewDL, branched_dl)
         return self._continue_parse
 
@@ -1345,6 +1436,25 @@ class DL(DataParser):
     def first_from_enum(self, enum: list[tuple]):
         return [val[0] for val in enum]
 
+    def gsSPSetOtherMode_HEx2(self, macro: Macro):
+        # in ex2 binary the data is encoded differently
+        # shift = 32 - shift - len
+        # len = len - 1
+        # in other microcodes shift and len are unchaged from gbi args
+        num_bits = macro.args[2] + 1
+        shift = 32 - macro.args[1] - num_bits
+        # cmd, shift, len, data
+        return self.gsSPSetOtherMode_H(macro.partial(macro.args[0], shift, num_bits, macro.args[3]))
+
+    def gsSPSetOtherMode_LEx2(self, macro: Macro):
+        # in ex2 binary the data is encoded differently
+        # shift = 32 - shift - len
+        # len = len - 1
+        # in other microcodes shift and len are unchaged from gbi args
+        num_bits = macro.args[2] + 1
+        shift = 32 - macro.args[1] - num_bits
+        return self.gsSPSetOtherMode_L(macro.partial(macro.args[0], shift, num_bits, macro.args[3]))
+
     def gsSPSetOtherMode_H(self, macro: Macro):
         mask = ((1 << macro.args[2]) - 1) << macro.args[1]
         data = macro.args[3] & mask
@@ -1356,10 +1466,10 @@ class DL(DataParser):
                 vals = range(2**num_bits)
             if mask & mode_bits:
                 mode_data = data & mode_bits
-                mode_options = {a << shift: self.first_from_enum(enum) for a in vals}
-                call(Macro("", mode_options.get(mode_data)))
+                mode_options = {a << shift: enum_op for enum_op, a in zip(self.first_from_enum(enum), vals)}
+                call(Macro("", [mode_options.get(mode_data)]))
 
-        set_mode_data(self.f3d_gbi.G_MDSFT_ALPHADITHER, 2, enumAlphaDither, self.gsDPSetAlphaCompare)
+        set_mode_data(self.f3d_gbi.G_MDSFT_ALPHADITHER, 2, enumAlphaDither, self.gsDPSetAlphaDither)
         set_mode_data(self.f3d_gbi.G_MDSFT_RGBDITHER, 2, enumRGBDither, self.gsDPSetColorDither)
         set_mode_data(self.f3d_gbi.G_MDSFT_COMBKEY, 1, enumCombKey, self.gsDPSetCombineKey)
         set_mode_data(self.f3d_gbi.G_MDSFT_TEXTCONV, 3, enumTextConv, self.gsDPSetTextureConvert, vals=[0, 5, 6])
@@ -1368,17 +1478,125 @@ class DL(DataParser):
         set_mode_data(self.f3d_gbi.G_MDSFT_TEXTLOD, 1, enumTextLOD, self.gsDPSetTextureLOD)
         set_mode_data(self.f3d_gbi.G_MDSFT_TEXTDETAIL, 2, enumTextDetail, self.gsDPSetTextureDetail, vals=[0, 2, 3])
         set_mode_data(self.f3d_gbi.G_MDSFT_TEXTPERSP, 1, enumTextPersp, self.gsDPSetTexturePersp)
-        set_mode_data(self.f3d_gbi.G_MDSFT_CYCLETYPE, 2, enumCycleType, self.gsDPSetCycleType)
+        set_mode_data(self.f3d_gbi.G_MDSFT_CYCLETYPE, 2, enumCycleType, self.gsDPSetCycleType, vals=[0, 1, 2, 3])
         set_mode_data(self.f3d_gbi.G_MDSFT_COLORDITHER, 1, enumColorDither, self.gsDPSetColorDither)
         set_mode_data(self.f3d_gbi.G_MDSFT_PIPELINE, 1, enumPipelineMode, self.gsDPPipelineMode)
         return self._continue_parse
 
+    # TODO clean this up/reuse dicts from GBI class
+    # render mode dict data
+    gbl_cyc_bits = {
+        8: "AA_EN",
+        0x10: "Z_CMP",
+        0x20: "Z_UPD",
+        0x40: "IM_RD",
+        0x80: "CLR_ON_CVG",
+        0x1000: "CVG_X_ALPHA",
+        0x2000: "ALPHA_CVG_SEL",
+        0x4000: "FORCE_BL",
+    }
+
+    cvg_dst_bits = {
+        0: "CVG_DST_CLAMP",
+        256: "CVG_DST_WRAP",
+        512: "CVG_DST_FULL",
+        768: "CVG_DST_SAVE",
+    }
+
+    z_mode_bits = {
+        0: "ZMODE_OPA",
+        1024: "ZMODE_INTER",
+        2048: "ZMODE_XLU",
+        3072: "ZMODE_DEC",
+    }
+
+    gbl_clk_a = {
+        0: "G_BL_A_IN",
+        1: "G_BL_A_FOG",
+        2: "G_BL_A_SHADE",
+        3: "G_BL_0",
+    }
+    gbl_clk_b = {
+        0: "G_BL_1MA",
+        1: "G_BL_A_MEM",
+        2: "G_BL_1",
+        3: "G_BL_0",
+    }
+    # also p
+    gbl_clk_m = {
+        0: "G_BL_CLR_IN",
+        1: "G_BL_CLR_MEM",
+        2: "G_BL_CLR_BL",
+        3: "G_BL_CLR_FOG",
+    }
+
+    @staticmethod
+    def gbl_shiftL_get(val, shift, macros, mask=3):
+        return macros.get((val << shift) & mask)
+
+    @staticmethod
+    def gbl_shiftR_get(val, shift, macros, mask=3):
+        return macros.get((val >> shift) & mask)
+
+    def GBL_c1_decode(self, clk1):
+        return (
+            self.gbl_shiftR_get(clk1, 30, self.gbl_clk_m),
+            self.gbl_shiftR_get(clk1, 26, self.gbl_clk_a),
+            self.gbl_shiftR_get(clk1, 22, self.gbl_clk_m),
+            self.gbl_shiftR_get(clk1, 18, self.gbl_clk_b),
+        )
+
+    def GBL_c2_decode(self, clk2):
+        return (
+            self.gbl_shiftR_get(clk2, 28, self.gbl_clk_m),
+            self.gbl_shiftR_get(clk2, 24, self.gbl_clk_a),
+            self.gbl_shiftR_get(clk2, 20, self.gbl_clk_m),
+            self.gbl_shiftR_get(clk2, 16, self.gbl_clk_b),
+        )
+
     def gsSPSetOtherMode_L(self, macro: Macro):
         mask = ((1 << macro.args[2]) - 1) << macro.args[1]
         data = macro.args[3] & mask
-        # ignore this for now
+        # old code copied over, it is kinda terse and has bad naming..
         if mask & 0xFFFFFFF8:
-            render_mode = data & 0xFFFFFFF8
+            # cycle 1 value for the blender
+            clk1 = data & (((3 << 12) + (3 << 8) + (3 << 4) + 3) << 18) + (0x1FFF << 3)
+            # if pass, don't take cycle dependent args for 1 cycle, same with fog shade
+            if clk1 & 0xFFFF0000 == 0x0C080000:
+                clk1 = 0x0C080000
+            # fog shade surf
+            if clk1 & 0xFFFF0000 == 0xC8000000:
+                clk1 = 0xC8000000
+            # fog shade prim
+            if clk1 & 0xFFFF0000 == 0xC4000000:
+                clk1 = 0xC4000000
+            # cycle 2 data for the blender
+            clk2 = data & (((3 << 12) + (3 << 8) + (3 << 4) + 3) << 16) + (0x1FFF << 3)
+            a, b = Render_Modes.get(clk1, f"0x{clk1:08X}"), Render_Modes.get(clk2, f"0x{clk2:08X}")
+            # manually make render mode if it isn't found in the preset table
+            if a not in Render_Modes.values() or b not in Render_Modes.values():
+                # a list of masks for each the independent bits, single state only, unshifted
+                other_bits = (0x8, 0x10, 0x20, 0x40, 0x80, 0x1000, 0x2000, 0x4000)
+
+                # manually compose the render mode macro
+                manual = [self.gbl_cyc_bits.get(data & bit) for bit in other_bits if self.gbl_cyc_bits.get(data & bit)]
+                # add in multiplexed modes
+                manual.append(self.cvg_dst_bits.get(data & (3 << 8)))
+                manual.append(self.z_mode_bits.get(data & (3 << 10)))
+                # add in cycle 1 and cycle 2 values
+                cyc_1 = f"GBL_c1({', '.join(self.GBL_c1_decode(clk1))})"
+                cyc_2 = f"GBL_c2({', '.join(self.GBL_c2_decode(clk2))})"
+                # turn it into single string
+                manual = " | ".join(manual)
+                print(
+                    "gsDPSetRenderMode",
+                    f"{manual} | {cyc_1}",
+                    f"{manual} | {cyc_2}",
+                    "manually set bits, deal with later?",
+                )
+            else:
+                self.last_mat.RenderMode = [a, b]
+                # print("othermode L", macro, self.last_mat.RenderMode)
         if mask & 4:
             mode_data = data & 0x4
             self.gsDPSetDepthSource(macro.partial("G_ZS_PRIM" if mode_data else "G_ZS_PIXEL"))
@@ -1535,6 +1753,10 @@ class DL(DataParser):
 
         return [get_flags(arg) for arg in args]
 
+    # on ex2 the args for clear are NOT
+    def parse_geo_flags_ex2(self, args: list[int]):
+        return self.parse_geo_flags([(1 << 24) - 1 - args[0], args[1]])
+
     def gsSPClearGeometryMode(self, macro: Macro):
         self.NewMat = 1
         args = [a.strip() for a in macro.args[0].split("|")]
@@ -1555,8 +1777,8 @@ class DL(DataParser):
 
     def gsSPGeometryMode(self, macro: Macro):
         self.NewMat = 1
-        argsC = [a.strip() for a in macro.args[0].split("|")]
-        argsS = [a.strip() for a in macro.args[1].split("|")]
+        argsC = [a.strip() for a in macro.args[0].split("|") if a]
+        argsS = [a.strip() for a in macro.args[1].split("|") if a]
         for a in argsC:
             if a in self.last_mat.GeoSet:
                 self.last_mat.GeoSet.remove(a)
@@ -1608,9 +1830,12 @@ class DL(DataParser):
         }
         d = {0: "COMBINED", 1: "TEXEL0", 2: "TEXEL1", 3: "PRIMITIVE", 4: "SHADE", 5: "ENVIRONMENT", 6: "1", 7: "0"}
         aa = {0: "COMBINED", 1: "TEXEL0", 2: "TEXEL1", 3: "PRIMITIVE", 4: "SHADE", 5: "ENVIRONMENT", 6: "1", 7: "0"}
-        ba = {0: "COMBINED", 1: "TEXEL0", 2: "TEXEL1", 3: "PRIMITIVE", 4: "SHADE", 5: "ENVIRONMENT", 6: "1", 7: "0"}
-        ca = da = aa
-        return [d.get(val, 0) for val, d in zip(args, [a, b, c, d, aa, ba, ca, da] * 2)]
+        da = ba = aa
+        # ca has lod frac instead of "1", and "0" is LOD_Fraction, copy because mutability
+        ca = copy(aa)
+        ca[6] = "PRIM_LOD_FRAC"
+        ca[0] = "LOD_FRACTION"
+        return [enum_ops.get(val, 0) for val, enum_ops in zip(args, [a, b, c, d, aa, ba, ca, da] * 2)]
 
     def gsDPSetCombineMode(self, macro: Macro):
         self.NewMat = 1

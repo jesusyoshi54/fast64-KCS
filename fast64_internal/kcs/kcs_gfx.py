@@ -33,6 +33,7 @@ from ..utility import (
     duplicateHierarchy,
     cleanupDuplicatedObjects,
     transform_mtx_blender_to_n64,
+    gammaInverse,
     yUpToZUp,
     getFMeshName,
     parentObject,
@@ -126,12 +127,45 @@ class Tex_Scroll(KCS_BinProcess, KCS_BinWrite):
                     scr.textures = self.get_bank_index_pairs(start, stop=BI_STOP)
 
 
+class KCS_Material(Mat):
+    # maybe different?
+    _base_combiner = (
+        # color
+        "0",
+        "0",
+        "0",
+        "SHADE",
+        # alpha
+        "0",
+        "0",
+        "0",
+        "1",
+    )
+
+    def __init__(self, layer: int = None, bin_file: BinaryIO = None):
+        super().__init__(self, bin_file=bin_file)
+        # base geo mode has lighting off?
+        # self.GeoClear = ["G_LIGHTING"]
+
+    # while binary, all the KCS images should be pngs
+    def load_texture(self, force_new_tex: bool, textures: dict, path: Path, tex: Texture):
+        img_path = path / f"bank_{tex.tex_img[0]}" / tex.tex_img[1] / f"image.{tex.eval_texture_format().lower()}.png"
+        img_name = f"kcs_png_{tex.tex_img[0]}_{tex.tex_img[1]}"
+        image = bpy.data.images.get(str(img_name))
+        if not image and img_path.exists():
+            image = bpy.data.images.load(filepath=str(img_path))
+            image.name = str(img_name)
+            return image
+        else:
+            return image
+
+
 # used to parse imports with specific kirby information, works on entire layouts
 class KCS_F3d(DL):
-    def __init__(self, bin_file, last_mat=None, parse_target=DataParser._binary_parsing):
+    def __init__(self, bin_file: BinaryIO, parse_target=DataParser._binary_parsing):
         self.last_layout = None
         self.cur_geo = None
-        super().__init__(lastmat=last_mat, parse_target=parse_target)
+        super().__init__(lastmat=KCS_Material(bin_file=bin_file), parse_target=parse_target)
         self.bin_file = bin_file
 
     # use tex scroll struct info to get the equivalent dynamic DL, and set the t_scroll flag to true in mat so when getting mats, I can return an array of mats
@@ -142,22 +176,22 @@ class KCS_F3d(DL):
         flgs = scr.scroll.flags
         # do textures and palettes by taking only the first texture, the rest will have to go into the scroll object
         if flgs & 3:
-            Timg = scr.textures[0]
-            Fmt = scr.scroll.fmt1
-            Siz = scr.scroll.siz1
+            Timg = (str(scr.textures[0][0]), str(scr.textures[0][1]))
+            Fmt = str(scr.scroll.fmt1)
+            Siz = str(scr.scroll.siz1)
             loadtex = Texture(Timg, Fmt, Siz)
             loadtex.scr_tex = scr.textures[:-1]
             self.last_mat.loadtex = loadtex
             # if both textures are present, dyn DL loads tex1 (tile 6)
             # this results in both just being the same as far as my
             # export is concerned, but I will replicate DL bhv
-            if flgs & 3 == 3:
-                self.last_mat.tex1 = loadtex
-                self.last_mat.tex1.scr_tex = scr.textures[:-1]
+            # if flgs & 3 == 3:
+            #     self.last_mat.tex1 = loadtex
+            #     self.last_mat.tex1.scr_tex = scr.textures[:-1]
         # if there is both a tex and a palette, then the load TLUT
         # is inside of the dyn DL, otherwise it isn't
         if flgs & 4:
-            Timg = scr.palettes[0]
+            Timg = (str(scr.palettes[0][0]), str(scr.palettes[0][1]))
             Fmt = "G_IM_FMT_RGBA"
             Siz = "G_IM_SIZ_16b"
             pal_tex = Texture(Timg, Fmt, Siz)
@@ -188,11 +222,12 @@ class KCS_F3d(DL):
         self.cur_geo = geo
         self.last_layout = layout
         if not last_mat:
-            self.last_mat = Mat()
+            self.last_mat = KCS_Material(bin_file=self.bin_file)
         else:
             self.last_mat = last_mat
         self.init_stream()
         for entry in layout.entries:
+            # TODO set render mode preset based on entry pt mark?
             for gfx_list in entry.gfx_lists:
                 if gfx_list:
                     self.continue_stream_DL(self.seg2phys(gfx_list))
@@ -232,7 +267,7 @@ class KCS_F3d(DL):
 
     def gsDPSetTextureImage(self, macro: Macro):
         self.NewMat = 1
-        tex_img = (macro.args[3] >> 16, macro.args[3] & 0xFFFF)
+        tex_img = (str(macro.args[3] >> 16), str(macro.args[3] & 0xFFFF))  # a bank index
         fmt = macro.args[0]
         siz = macro.args[1]
         self.last_mat.loadtex = Texture(tex_img, fmt, siz)
@@ -276,6 +311,28 @@ class KCS_F3d(DL):
         else:
             return num & 0x00FFFFFF
 
+    # same as parent just deal with UVs being flipped
+    def apply_loop_data(self, mat: bpy.Types.Material, mesh: bpy.Types.Mesh, tri, uv_map, v_color, v_alpha):
+        tri.material_index = mat
+        # Get texture size or assume 32, 32 otherwise
+        i = mesh.materials[mat].f3d_mat.tex0.tex
+        if not i:
+            WH = (32, 32)
+        else:
+            WH = i.size
+        # Set UV data and Vertex Color Data
+        for v, l in zip(tri.verts, tri.loops):
+            uv = self.UVs[v.index]
+            vcol = self.VCs[v.index]
+            # scale verts
+            l[uv_map].uv = [a * (1 / (32 * b)) if b > 0 else a * 0.001 * 32 for a, b in zip(uv, WH)]
+            # flip UVs, otherwise same as above
+            # TODO maybe make specific function to deal with this for overrides
+            flip = lambda x: x * -1 + 1
+            l[uv_map].uv[1] = flip(l[uv_map].uv[1])
+            l[v_color] = [*gammaInverse([a / 255 for a in vcol]), 255]
+            l[v_alpha] = [vcol[3] / 255 for i in range(4)]
+
     def apply_f3d_mesh_dat(self, obj: bpy.types.Object, mesh: bpy.types.Mesh, tex_path: Path, cleanup=False):
         self.apply_mesh_data(obj, mesh, 0, tex_path, True)
         # TODO add in cleanup operators here
@@ -306,6 +363,7 @@ class EntryDouble(KCS_BinProcess, KCS_BinWrite):
 class DLPair(KCS_BinProcess, KCS_BinWrite):
     gfx_list_1: int  # ptr to display list
     gfx_list_2: int  # ptr to display list
+    mark: int = 0  # default to OPA list
 
     @property
     def gfx_lists(self):
@@ -374,6 +432,7 @@ class FauxLayout:
 @dataclass
 class FauxEntry:
     gfx_list: int
+    mark: int = 0  # default to OPA list
 
     @property
     def gfx_lists(self):
