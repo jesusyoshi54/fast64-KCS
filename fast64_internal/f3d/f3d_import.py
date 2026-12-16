@@ -259,7 +259,7 @@ class Tile(TexBase):
         self.tmem = -1  # because 0 is the start
 
     def __str__(self):
-        return f"Tile(fmt={repr(self.fmt)}, siz={repr(self.siz)}, tmem={repr(self.tmem)})"
+        return f"Tile(fmt={repr(self.fmt)}, siz={repr(self.siz)}, tflags={repr(self.Tflags)}, sflags={repr(self.Sflags)}, tmem={repr(self.tmem)})"
 
 
 @dataclass(init=True, eq=True, unsafe_hash=True)
@@ -644,6 +644,7 @@ class Mat:
     ):
         tile.standardize_fields()
         tex_prop.tex_reference = str(tex_img)  # setting prop for hash purposes
+        tex_prop.autoprop = False
         tex_prop.tex_set = True
         tex_prop.tex = image
         tex_prop.tex_format = tile.eval_texture_format()
@@ -1000,10 +1001,11 @@ class DL(DataParser):
                     ),  # size offset dmem_index seg_ptr, reorder -> index siz seg_ptr offset
                     f3d_gbi.G_MODIFYVTX: ("gsSPModifyVertex", PackedFormat(">BHl")),  # enum buf_index new_val
                     f3d_gbi.G_CULLDL: ("gsSPCullDisplayList", PackedFormat(">7B")),  # I'll just be ignoring this anyway
-                    f3d_gbi.G_BRANCH_Z: (
+                    f3d_gbi.G_RDPHALF_1: (
                         "gsSPBranchLessZrg",
-                        PackedFormat(">15B"),
-                    ),  # leads w/ rdp half cmd, deal with later
+                        PackedFormat(">15B", reorder=(1, 3, 4, 5), bit_packing=(24, 32, 8, 12, 12, 32)),
+                    ),  # leads w/ rdp half cmd, pad dl_ptr gbranch_z_op vtx*5 vtx*2 zcmp_val
+                    # TODO deal with proper implementation of this/properly dilineate between rdphalf 1 leads
                     f3d_gbi.G_LOAD_UCODE: (
                         "gsSPLoadUcodeEx",
                         PackedFormat(">15B"),
@@ -1074,8 +1076,10 @@ class DL(DataParser):
             ),  # ul_s ul_t pad tile texels dxt, reorder -> tile ul_s ul_t texels dxt
             f3d_gbi.G_SETTILESIZE: (
                 "gsDPSetTileSize",
-                PackedFormat(">7B", bit_packing=(12, 12, 8, 12, 12)),
-            ),  # ul_s ul_t tile width height
+                PackedFormat(
+                    ">7B", reorder=(2, 0, 1, 3, 4), bit_packing=(12, 12, 8, 12, 12), post_unpack=self.shift_tile_size
+                ),
+            ),  # ul_s ul_t tile width height -> tile ul_s ul_t width height
             f3d_gbi.G_LOADTLUT: (
                 "gsDPLoadTLUTCmd",
                 PackedFormat(">7B", reorder=(1, 2), bit_packing=(28, 4, 12, 12)),
@@ -1282,16 +1286,17 @@ class DL(DataParser):
 
     def gsSPModifyVertex(self, macro: Macro):
         vtx = self.VertBuff[hexOrDecInt(macro.args[0])]
-        where = self.eval_modify_vtx(macro.args[1])
+        where = hexOrDecInt(macro.args[1])
+        # where = self.eval_modify_vtx(macro.args[1]) # G_MWO_POINT_ST is 0x14, RGBA 0x10
         val = hexOrDecInt(macro.args[2])
         # if it is None, something weird, or screenspace I won't edit it
-        if where == "ST":
+        if where == 0x14:
             uv = (val >> 16) & 0xFFFF, val & 0xFFFF
             self.Verts.append(self.Verts[vtx])
             self.UVs.append(uv)
             self.VCs.append(self.VCs[vtx])
             self.VertBuff[hexOrDecInt(macro.args[0])] = len(self.Verts)
-        elif where == "RGBA":
+        elif where == 0x10:
             vertex_col = [(val >> 8 * i) & 0xFF for i in range(4)].reverse()
             self.Verts.append(self.Verts[vtx])
             self.UVs.append(self.UVs[vtx])
@@ -1916,6 +1921,11 @@ class DL(DataParser):
         siz = macro.args[1]
         self.last_mat.loadtex = Texture(tex_img, fmt, siz)
         return self._continue_parse
+
+    def shift_tile_size(self, args: list[int]):
+        # tile ul_s ul_t width height
+        # siz - 1 << 2 or 0
+        return [0, *[(a >> 2) + 1 if a else 0 for a in args[1:]]]
 
     def gsDPSetTileSize(self, macro: Macro):
         self.NewMat = 1

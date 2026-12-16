@@ -35,35 +35,35 @@ from ..utility import (
 
 
 # this animation class holds all the anim data in the file
-class AnimBin(BinProcess, BinWrite):
-    def __init__(self, file: BinaryIO):
-        self.file = file
-        self.anim_header = self.upt(0, ">3L", 12)
+class AnimBin(KCS_BinProcess, KCS_BinWrite):
+    def __init__(self, bin_file: BinaryIO):
+        self.bin_file = bin_file
+        self.anim_header = self.unpack_type_kcs(0, ">3L")
         num_parts = self.anim_header[2]
         self.mode = self.anim_header[1]
         self.anim_scripts = {}
         self.anim_offsets = []
         self.anim_starts = []
-        self.virtual_offsets = [self.upt(12 + 4 * i, ">L", 4) for i in range(num_parts)]
+        self.virtual_offsets = [self.unpack_type_kcs(12 + 4 * i, ">L") for i in range(num_parts)]
         # mode 2 just starts
         if self.mode == 2:
-            return self.decode_mode_2(file)
-        data_start = min(self.upt(offset, ">L", 4) for offset in self.virtual_offsets)
+            return self.decode_mode_2()
+        data_start = min(self.unpack_type_kcs(offset, ">L") for offset in self.virtual_offsets)
         head = self.anim_header[0]
         while head < data_start:
-            start = self.upt(head, ">L", 4)
+            start = self.unpack_type_kcs(head, ">L")
             self.anim_offsets.append(start)
             head += 4
         if self.mode == 0:
-            return self.decode_mode_0(file)
+            return self.decode_mode_0()
         elif self.mode == 1:
-            return self.decode_mode_1(file)
+            return self.decode_mode_1()
 
-    def decode_mode_0(self, file):
+    def decode_mode_0(self):
         for index, bone in enumerate(self.anim_offsets):
             if bone == 0:
                 continue
-            self.anim_scripts[bone] = AnimScript(file, bone)
+            self.anim_scripts[bone] = AnimScript(self.bin_file, bone)
             self.anim_starts.append(bone)
         # self.virtual_offsets = [
         # self.get_symbol_from_locations(
@@ -86,18 +86,18 @@ class AnimBin(BinProcess, BinWrite):
         # for offset in self.anim_offsets
         # ]
 
-    def decode_mode_1(self, file):
+    def decode_mode_1(self):
         self.texture_scroll_anims = []
         ranges = [offset for offset in self.anim_offsets if offset]
-        ranges = [*sorted(ranges), len(file)]
+        ranges = [*sorted(ranges), len(self.bin_file)]
         for start, end in zip(ranges[0::1], ranges[1::1]):
             head = start
             scrolls = []
             while head < end:
-                start = self.upt(head, ">L", 4)
+                start = self.unpack_type_kcs(head, ">L")
                 self.texture_scroll_anims.append(start)
                 if start:
-                    self.anim_scripts[start] = AnimScript(file, start)
+                    self.anim_scripts[start] = AnimScript(self.bin_file, start)
                     self.anim_starts.append(start)
                 head += 4
         # self.virtual_offsets = [
@@ -121,19 +121,19 @@ class AnimBin(BinProcess, BinWrite):
         # for offset in self.anim_offsets
         # ]
 
-    def decode_mode_2(self, file):
-        self.anim_scripts[0] = AnimScript(file, self.anim_header[0])
+    def decode_mode_2(self):
+        self.anim_scripts[0] = AnimScript(self.bin_file, self.anim_header[0])
 
-    def Write(self, file):
-        # write comment with file location
+    def Write(self, c_file):
+        # write comment with c_file location
         if self.ptrs:
-            file.write(f"//start 0x{self.ptrs[0]:X} - end 0x{self.ptrs[1]:X}\n{anim_data_includes}\n")
+            c_file.write(f"//start 0x{self.ptrs[0]:X} - end 0x{self.ptrs[1]:X}\n{anim_data_includes}\n")
         # write global include statements
 
         self.WriteDictStruct(
             self.anim_header,
             anim_header,
-            file,
+            c_file,
             "",
             "Animheader Animation_Header",
             symbols=self.symbols,
@@ -142,7 +142,7 @@ class AnimBin(BinProcess, BinWrite):
 
         if self.mode != 2:
             self.write_arr(
-                file,
+                c_file,
                 "void *virtual_offsets",
                 self.virtual_offsets,
                 self.format_arr_ptr,
@@ -153,7 +153,7 @@ class AnimBin(BinProcess, BinWrite):
 
         if self.mode != 2:
             self.write_arr(
-                file,
+                c_file,
                 "void *anim_offsets",
                 self.anim_offsets,
                 self.format_arr_ptr,
@@ -163,12 +163,12 @@ class AnimBin(BinProcess, BinWrite):
             )
 
         for anims in self.anim_scripts:
-            anims.write(file)
+            anims.write(c_file)
             self.add_header_child(anims)
 
         if self.mode == 1:
             self.write_arr(
-                file,
+                c_file,
                 "void *scroll_offsets",
                 self.texture_scroll_anims,
                 self.format_arr_symbols,
@@ -178,25 +178,25 @@ class AnimBin(BinProcess, BinWrite):
             )
 
 
-class AnimScript(BinProcess, BinWrite):
+class AnimScript(KCS_BinProcess, KCS_BinWrite):
     debug = False
 
-    def __init__(self, file, start):
-        self.file = file
+    def __init__(self, bin_file: BinaryIO, start):
+        self.bin_file = bin_file
         x = 0
         self.cmds = []
         self.header = []
         self.start = start
         while True:
-            cmd = self.upt(start + x, ">L", 4)
+            cmd = self.unpack_type_kcs(start + x, ">L")
             if self.debug:
-                print(f"cmd start: 0x{start + x:X}", f"file length: {len(file):X}")
+                print(f"cmd start: 0x{start + x:X}", f"file length: {len(bin_file):X}")
             anim_cmd = self.get_cmd(cmd)
             if self.debug:
                 print(anim_cmd)
-            x += anim_cmd.unpack_transform(file, start + x)
+            x += anim_cmd.unpack_transform(bin_file, start + x)
             self.cmds.append(anim_cmd)
-            if anim_cmd.cmd in [0x0, 0xE] or (start + x) >= len(file):
+            if anim_cmd.cmd in [0x0, 0xE] or (start + x) >= len(bin_file):
                 break
 
     def unique_cmds(self):
@@ -228,16 +228,16 @@ class AnimScript(BinProcess, BinWrite):
             anim_cmd = AnimCmd(case, scale, None, transform_bitfield=transform)
         return anim_cmd
 
-    def write(self, file):
+    def write(self, c_file):
         length = sum([cmd.length() for cmd in self.cmds])
         self.add_header_data(f"AnimScript anim_script_{self.start:X}[{length}]", static=True)
-        file.write(f"static AnimScript anim_script_{self.start:X}[{length}] = {{\n")
+        c_file.write(f"static AnimScript anim_script_{self.start:X}[{length}] = {{\n")
         for cmd in self.cmds:
-            cmd.write(file)
-        file.write("};\n\n")
+            cmd.write(c_file)
+        c_file.write("};\n\n")
 
 
-class ChannelTransform(BinProcess):
+class ChannelTransform(KCS_BinProcess):
     def __init__(self, field, cmd, name: str = "", has_vel: bool = False):
         self.field = field or None
         self.cmd = cmd
@@ -282,23 +282,24 @@ class ChannelTransform(BinProcess):
             return self.unpack_float(dat)
 
     def unpack_int(self, dat: bytes):
-        self.file = dat
-        self.field = self.upt(0, ">L", 4)
+        self.field = self.unpack_type(dat, 0, ">L", make_str=False)
         return 4
 
     def unpack_float(self, dat: bytes):
-        self.file = dat
-        self.field = self.upt(0, ">f", 4)
+        self.field = self.unpack_type(dat, 0, ">f", make_str=False)
         return 4
 
     def unpack_scroll(self, dat: bytes):
-        self.file = dat
         if self.cmd in [0x17]:
-            self.field = self.upt(0, ">f", 4)
+            self.field = self.unpack_type(dat, 0, ">f", make_str=False)
             return 4
         else:
-            self.field = self.upt(0, ">4B", 4)
+            self.field = self.unpack_type(dat, 0, ">4B", make_str=False)
             return 4
+
+
+# swap X and Y
+transform_test = lambda: Matrix(((1, 0, 0, 0), (0, 0, -1, 0), (0, 1, 0, 0), (0, 0, 0, 1)))
 
 
 @dataclass
@@ -314,6 +315,7 @@ class FieldFrame:
         if self.path == "location":
             new_val = bone_rest_position.inverted() @ Matrix.LocRotScale(vector_val, None, None)
             self.value = new_val.translation[self.arr_index]
+            print(self.value, self.arr_index)
             return
         if self.path == "scale":
             new_val = bone_rest_position.inverted() @ Matrix.LocRotScale(None, None, vector_val)
@@ -324,7 +326,7 @@ class FieldFrame:
             return
 
 
-class FieldTransform(BinProcess):
+class FieldTransform(KCS_BinProcess):
     def __init__(self, bit_field: int, name: str, has_vel: bool = False):
         self.x = bit_field & 4 != 0
         self.y = bit_field & 2 != 0
@@ -406,14 +408,17 @@ class FieldTransform(BinProcess):
         return f"{self.name}_{'X' if self.exists(self.x) else ''}{'Y' if self.exists(self.y) else ''}{'Z' if self.exists(self.z) else ''}({', '.join([str_out(val) for val in self.write_fields if val is not False])})"
 
     def unpack_dat(self, dat: bytes):
-        self.file = dat
         head = 0
 
         def up_float(has_vel, head):
             if has_vel:
-                return self.upt(head, ">f", 4), self.upt(head + 4, ">f", 4), head + 8
+                return (
+                    self.unpack_type(dat, head, ">f", make_str=False),
+                    self.unpack_type(dat, head + 4, ">f", make_str=False),
+                    head + 8,
+                )
             else:
-                return self.upt(head, ">f", 4), 0, head + 4
+                return self.unpack_type(dat, head, ">f", make_str=False), 0, head + 4
 
         if self.exists(self.x):
             self.x, self.vel_x, head = up_float(self.has_vel, head)
@@ -425,7 +430,7 @@ class FieldTransform(BinProcess):
 
 
 @dataclass
-class AnimCmd(BinProcess):
+class AnimCmd(KCS_BinProcess):
     cmd: int
     scale: int
     transforms: Union[float, tuple[FieldTransform]]
@@ -450,22 +455,22 @@ class AnimCmd(BinProcess):
             transforms = self.transforms
         return f"cmd: {hex(self.cmd)}, cmd_enum: {hex(self.cmd_enum)}, scale: {self.scale}, transforms: {transforms}"
 
-    def unpack_transform(self, file, start):
+    def unpack_transform(self, bin_file, start):
         # these cmds have no args
         if self.cmd in [0x0, 0x1, 0x2, 0xC, 0xF, 0x10]:
             return 4
 
         # these cmds have a fixed number of args
         if not self.transforms:
-            self.file = file
+            self.bin_file = bin_file
             if self.cmd == 0xD:
-                self.transforms = ChannelTransform(self.upt(start + 4, ">2L", 8), self.cmd)
+                self.transforms = ChannelTransform(self.unpack_type_kcs(start + 4, ">2L"), self.cmd)
                 return 12
             if self.cmd == 0xE:
-                self.transforms = ChannelTransform(self.upt(start + 4, ">L", 4), self.cmd)
+                self.transforms = ChannelTransform(self.unpack_type_kcs(start + 4, ">L"), self.cmd)
                 return 8
             if self.cmd == 0x17:
-                self.transforms = ChannelTransform(self.upt(start + 4, ">2f", 8), self.cmd)
+                self.transforms = ChannelTransform(self.unpack_type_kcs(start + 4, ">2f"), self.cmd)
                 return 12
             raise Exception(f"cmd {self} has no unpacking instructions")
 
@@ -473,7 +478,7 @@ class AnimCmd(BinProcess):
         for transform in self.transforms:
             if not transform or not transform.has_transform:
                 continue
-            dat = file[start + x : start + x + transform.length()]
+            dat = bin_file[start + x : start + x + transform.length()]
             x += transform.unpack_dat(dat)
         return x
 
@@ -482,31 +487,31 @@ class AnimCmd(BinProcess):
             return str(self.transforms)
         return ", ".join([transform.write() for transform in self.all_transforms if transform])
 
-    def write_cmd_16(self, file):
-        file.write(f"\t{anim_cmd_enums.get(self.cmd, self.cmd)}(0x{self.transform_bitfield:X}, {self.scale}),\n")
+    def write_cmd_16(self, c_file):
+        c_file.write(f"\t{anim_cmd_enums.get(self.cmd, self.cmd)}(0x{self.transform_bitfield:X}, {self.scale}),\n")
 
-    def write_cmd_15(self, file):
-        file.write(f"\t{anim_cmd_enums.get(self.cmd, self.cmd)}(0x{self.transform_bitfield:X}, {self.scale}),\n")
+    def write_cmd_15(self, c_file):
+        c_file.write(f"\t{anim_cmd_enums.get(self.cmd, self.cmd)}(0x{self.transform_bitfield:X}, {self.scale}),\n")
 
-    def write_cmd_14(self, file):
-        file.write(f"\t{anim_cmd_enums.get(self.cmd, self.cmd)}(0x{self.transforms:X}),\n")
+    def write_cmd_14(self, c_file):
+        c_file.write(f"\t{anim_cmd_enums.get(self.cmd, self.cmd)}(0x{self.transforms:X}),\n")
 
-    def write_cmd_12(self, file):
-        file.write(f"\t{anim_cmd_enums.get(self.cmd, self.cmd)}(0x{self.transform_bitfield:X}, {self.scale}),\n")
+    def write_cmd_12(self, c_file):
+        c_file.write(f"\t{anim_cmd_enums.get(self.cmd, self.cmd)}(0x{self.transform_bitfield:X}, {self.scale}),\n")
 
-    def write_cmd_2(self, file):
-        file.write(f"\t{anim_cmd_enums.get(self.cmd, self.cmd)}({self.scale}),\n")
+    def write_cmd_2(self, c_file):
+        c_file.write(f"\t{anim_cmd_enums.get(self.cmd, self.cmd)}({self.scale}),\n")
 
-    def write_cmd_0(self, file):
-        file.write(f"\t{anim_cmd_enums.get(self.cmd, self.cmd)}(),\n")
+    def write_cmd_0(self, c_file):
+        c_file.write(f"\t{anim_cmd_enums.get(self.cmd, self.cmd)}(),\n")
 
-    def write(self, file):
+    def write(self, c_file):
         write_func = getattr(self, f"write_cmd_{self.cmd}", None)
         if write_func:
-            write_func(file)
+            write_func(c_file)
             return
         else:
-            file.write(
+            c_file.write(
                 f"\t{anim_cmd_enums.get(self.cmd, self.cmd)}(0x{self.transform_bitfield:X}, {self.scale}, {self.transform_str()}),\n"
             )
 
@@ -628,9 +633,9 @@ class BpyAnim:
             bpy.ops.object.mode_set(mode="EDIT", toggle=False)
             bone = self.root.data.edit_bones[bone_index]
             mat = bone.matrix
-            while bone.parent is not None:
-                mat = bone.parent.matrix.inverted() @ mat
-                bone = bone.parent
+            # while bone.parent is not None:
+            #     mat = bone.parent.matrix.inverted() @ mat
+            #     bone = bone.parent
             bpy.ops.object.mode_set(mode="OBJECT", toggle=False)
             return transform_mtx_blender_to_n64() @ mat
 
